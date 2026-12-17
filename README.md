@@ -2,7 +2,16 @@
 
 ProjectProgress is a native Windows dashboard for milestones recorded in a local project. It displays the status and evidence written in the project notes. It does not estimate effort from file counts, code size or Git history.
 
-## Run
+
+[Website](https://ojeshfr.github.io/ProjectProgress/) · [Download Windows x64](https://github.com/ojeshfr/ProjectProgress/releases/download/v1.0.0/ProjectProgress-Flux-windows-x64.zip)
+
+![ProjectProgress showing synthetic milestones and evidence](fold-start.png)
+
+*The screenshot shows synthetic sample data.*
+
+ProjectProgress combines a C# WPF interface with a Rust data reader.
+
+## Get started
 
 Use the Windows x64 package with the .NET 8 Windows Desktop Runtime installed. Open ProjectProgress.exe, choose a local project folder, and select Refresh. View contains five themes and five layouts. Tab moves between controls, arrow keys select within each radio group, and Escape closes View.
 
@@ -42,7 +51,7 @@ If no file contains a recognized item, progress is Unknown. A read error or time
 
 The example in examples/demo is synthetic. Select that folder to try the reader.
 
-## Optional verified checks
+### Optional verified checks
 
 Checks displays a separate count from a trusted producer's local TSV ledger. Choose a file named name.tsv in the application folder's status directory or in %LOCALAPPDATA%\ProjectProgress\status. The filename uses ASCII letters, digits, dots, underscores or hyphens and is at most 80 characters. The app does not create a producer or persist the ledger selection across launches.
 
@@ -54,7 +63,7 @@ Use actual tabs between fields. States are planned, active or verified. Timestam
 
 While a ledger is selected and the window is visible and not minimized, the app checks its modification time every 20 seconds. Refresh also rereads it. Clear ledger stops the check.
 
-## Permissions and data
+### Permissions and data
 
 The app runs as the current user. It requests no elevation and makes no network calls. It reads the selected local folder's recognized notes and an explicitly selected app-local ledger. Network paths and redirected or linked paths are rejected. It does not walk the project tree, edit project files, run builds or open evidence labels.
 
