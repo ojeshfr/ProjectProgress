@@ -1,0 +1,392 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using Ellipse = System.Windows.Shapes.Ellipse;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using ShapePath = System.Windows.Shapes.Path;
+
+namespace ProjectProgress;
+
+public partial class Desk : Window
+{
+    internal const string AgentPrompt = "Inspect this project and create or update docs/PROGRESS.md. List stable milestones with explicit Verified, In progress, or Planned status and cite a real test, log, or accepted review for each Verified item. Do not invent percentages or mark untested work Verified.";
+    private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(20) };
+    private Snapshot? snapshot;
+    private string? projectPath, ledgerPath;
+    private long? lastStamp;
+    private int selected = -1, projectRequest, checksRequest;
+    private bool compact;
+    private Brush BrushFor(string key) => (Brush)FindResource(key);
+
+    public Desk() : this(SettingsStore.Load(SettingsStore.DefaultPath), SettingsStore.DefaultPath) { }
+
+    internal Desk(ViewSettings settings, string path)
+    {
+        viewSettings = settings;
+        settingsPath = path;
+        Themes.Apply(settings.Theme);
+        InitializeComponent();
+        timer.Tick += async (_, _) => await CheckStamp();
+        IsVisibleChanged += (_, _) => { UpdateTimer(); if (!IsVisible) { StopThemeMotion(); StopLayoutMotion(); } };
+        StateChanged += (_, _) => { UpdateTimer(); if (WindowState == WindowState.Minimized) { StopThemeMotion(); StopLayoutMotion(); } };
+        Closed += (_, _) => { timer.Stop(); DetachMotion(); projectRequest++; checksRequest++; };
+        ShowUnknown("Choose a project", "Select a local folder to read its recorded milestones from docs/PROGRESS.md.");
+        InitializeSwitcher();
+        AttachMotion();
+    }
+    internal void SetSnapshot(Snapshot data)
+    {
+        if (MotionActive) { StopThemeMotion(); StopLayoutMotion(); }
+        snapshot = data;
+        ProjectTitle.Text = ProjectChip.Text = string.IsNullOrWhiteSpace(data.Title) ? "Local project" : data.Title;
+        if (data.Milestones is null || data.Milestones.Length == 0)
+        {
+            ShowUnknown("Progress is unknown", string.IsNullOrWhiteSpace(data.Source) ? "Add a status table or checklist to docs/PROGRESS.md." : data.Source);
+            return;
+        }
+        UnknownPanel.Visibility = Notice.Visibility = Visibility.Collapsed;
+        int verified = data.Milestones.Count(m => m.Verified);
+        ProgressCaption.Text = $"{verified} of {data.Milestones.Length} milestones · verified locally";
+        selected = Math.Clamp(selected, -1, data.Milestones.Length - 1);
+        if (viewSettings.Layout != LayoutMode.Focus && selected < 0) selected = 0;
+        DrawTrack(verified, data.Milestones.Length);
+        RenderRows();
+    }
+
+    private void ShowUnknown(string title, string message)
+    {
+        selected = -1;
+        Rows.Children.Clear();
+        ProgressCaption.Text = "Progress unknown";
+        DrawTrack(0, 0);
+        UnknownTitle.Text = title;
+        UnknownText.Text = message;
+        UnknownPanel.Visibility = Visibility.Visible;
+    }
+
+    private void DrawTrack(int verified, int total)
+    {
+        Track.Visibility = total == 0 ? Visibility.Collapsed : Visibility.Visible;
+        Track.Children.Clear();
+        Track.ColumnDefinitions.Clear();
+        const int parts = 10;
+        double fill = total == 0 ? 0 : verified * parts / (double)total;
+        for (int i = 0; i < parts; i++)
+        {
+            Track.ColumnDefinitions.Add(new ColumnDefinition());
+            double fraction = Math.Clamp(fill - i, 0, 1);
+            FrameworkElement part;
+            if (fraction > 0 && fraction < 1)
+            {
+                var split = new Grid();
+                split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(fraction, GridUnitType.Star) });
+                split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1 - fraction, GridUnitType.Star) });
+                split.Children.Add(new Border { Background = BrushFor("ProgressBrush"), CornerRadius = new CornerRadius(3, 0, 0, 3) });
+                var rest = new Border { Background = BrushFor("RuleBrush"), CornerRadius = new CornerRadius(0, 3, 3, 0) };
+                Grid.SetColumn(rest, 1); split.Children.Add(rest); part = split;
+            }
+            else part = new Border { Background = BrushFor(fraction >= 1 ? "ProgressBrush" : "RuleBrush"), CornerRadius = new CornerRadius(3) };
+            part.Margin = new Thickness(0, 0, i == parts - 1 ? 0 : 3, 0);
+            Grid.SetColumn(part, i); Track.Children.Add(part);
+        }
+        System.Windows.Automation.AutomationProperties.SetName(Track, total == 0 ? "Progress unknown" : $"{verified} of {total} milestones verified");
+    }
+    internal void SelectRow(int index)
+    {
+        if (MotionActive) { StopThemeMotion(); StopLayoutMotion(); }
+        if (snapshot is null || index < 0 || index >= snapshot.Milestones.Length) return;
+        int previous = selected;
+        selected = viewSettings.Layout == LayoutMode.Focus && previous == index ? -1 : index;
+        if (viewSettings.Layout != LayoutMode.Focus) { RenderRows(); return; }
+        if (Rows.Children.Count != snapshot.Milestones.Length) { RenderRows(); return; }
+        if (previous >= 0) ReplaceRow(previous);
+        if (selected >= 0 && selected != previous) ReplaceRow(selected);
+    }
+
+    private void RenderRows()
+    {
+        Rows.Children.Clear();
+        layoutItems.Clear();
+        selectedButton = null;
+        if (snapshot is null || snapshot.Milestones.Length == 0) return;
+        if (viewSettings.Layout != LayoutMode.Focus && selected < 0) selected = 0;
+        switch (viewSettings.Layout)
+        {
+            case LayoutMode.Focus:
+                for (int i = 0; i < snapshot.Milestones.Length; i++) Rows.Children.Add(BuildRow(i));
+                break;
+            case LayoutMode.Ledger: RenderLedger(); break;
+            case LayoutMode.Split: RenderSplit(); break;
+            case LayoutMode.Timeline: RenderTimeline(); break;
+            case LayoutMode.Board: RenderBoard(); break;
+        }
+    }
+    private void ReplaceRow(int index)
+    {
+        Rows.Children.RemoveAt(index);
+        Rows.Children.Insert(index, BuildRow(index));
+    }
+
+    private Border BuildRow(int index)
+    {
+        var milestone = snapshot!.Milestones[index];
+        bool expanded = selected == index;
+        var row = new Grid { Margin = new Thickness(10, 0, 9, 0), MinHeight = 37 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(29) });
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        if (!compact) row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(20) });
+        row.Children.Add(MakeStatusIcon(milestone.Verified, milestone.Status));
+        var labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 5, 8, 5) };
+        labels.Children.Add(new TextBlock { Text = milestone.Title, FontSize = 14, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        string status = milestone.Verified ? "Verified" : string.IsNullOrWhiteSpace(milestone.Status) ? "Unknown" : milestone.Status;
+        if (compact) labels.Children.Add(new TextBlock { Text = status, FontSize = 12, Foreground = BrushFor("SecondaryBrush"), Margin = new Thickness(0, 2, 0, 0) });
+        Grid.SetColumn(labels, 1); row.Children.Add(labels);
+        if (!compact)
+        {
+            var statusText = new TextBlock { Text = status, Foreground = BrushFor("SecondaryBrush"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) };
+            Grid.SetColumn(statusText, 2); row.Children.Add(statusText);
+        }
+        var arrow = new ShapePath
+        {
+            Data = Geometry.Parse(expanded ? "M 1,3 L 5,7 9,3" : "M 3,1 L 7,5 3,9"),
+            Stroke = BrushFor("SecondaryBrush"), StrokeThickness = 1.25, Width = 10, Height = 10,
+            Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(arrow, row.ColumnDefinitions.Count - 1); row.Children.Add(arrow);
+        var button = new Button { Style = (Style)FindResource("RowAction"), Content = row, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        RegisterLayoutItem(index, button);
+        System.Windows.Automation.AutomationProperties.SetName(button, $"{milestone.Title}, {status}, {(expanded ? "expanded" : "collapsed")}");
+        button.Click += (_, _) =>
+        {
+            SelectRow(index);
+            if (Rows.Children[index] is Border b && b.Child is StackPanel group && group.Children[0] is Button replacement)
+                replacement.Focus();
+        };
+        var group = new StackPanel();
+        group.Children.Add(button);
+        if (expanded)
+        {
+            var evidence = new StackPanel { Margin = new Thickness(39, 3, 18, 14) };
+
+            evidence.Children.Add(new TextBlock { Text = "Evidence", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = BrushFor("SecondaryBrush"), Margin = new Thickness(0, 0, 0, 4) });
+            evidence.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(milestone.Evidence) ? "No evidence recorded for this milestone." : milestone.Evidence,
+                FontSize = 14, LineHeight = 21, TextWrapping = TextWrapping.Wrap
+            });
+            group.Children.Add(evidence);
+        }
+        return new Border
+        {
+            Background = expanded ? BrushFor("SelectionBrush") : Brushes.Transparent,
+            BorderBrush = expanded ? BrushFor("EdgeBrush") : BrushFor("RuleBrush"),
+            BorderThickness = expanded ? new Thickness(1) : new Thickness(0, 0, 0, 1),
+            CornerRadius = expanded ? new CornerRadius(8) : new CornerRadius(0),
+            Child = group
+        };
+    }
+
+    private FrameworkElement MakeStatusIcon(bool verified, string? status)
+    {
+        var canvas = new Canvas { Width = 17, Height = 17, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
+        canvas.Children.Add(new Ellipse
+        {
+            Width = 16, Height = 16, Fill = verified ? BrushFor("SecondaryBrush") : Brushes.Transparent,
+            Stroke = verified ? BrushFor("SecondaryBrush") : BrushFor("SecondaryBrush"), StrokeThickness = 1
+        });
+        if (verified)
+        {
+            var check = new ShapePath { Data = Geometry.Parse("M 0,4 L 3,7 9,1"), Stroke = BrushFor("CanvasBrush"), StrokeThickness = 1.5,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+            Canvas.SetLeft(check, 3.5); Canvas.SetTop(check, 4); canvas.Children.Add(check);
+        }
+        else if (string.Equals(status, "In progress", StringComparison.OrdinalIgnoreCase))
+        {
+            var dot = new Ellipse { Width = 6, Height = 6, Fill = BrushFor("SecondaryBrush") };
+            Canvas.SetLeft(dot, 5); Canvas.SetTop(dot, 5); canvas.Children.Add(dot);
+        }
+        return canvas;
+    }
+
+    private async Task LoadProject()
+    {
+        if (projectPath is null) return;
+        int request = ++projectRequest;
+        RefreshControl.IsEnabled = false;
+        Rows.Children.Clear();
+        UnknownPanel.Visibility = Visibility.Collapsed;
+        ProgressCaption.Text = "Reading local milestones";
+        DrawTrack(0, 0);
+        try
+        {
+            var data = await DataBridge.SnapshotAsync(projectPath);
+            if (request == projectRequest) SetSnapshot(data);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        {
+            if (request == projectRequest)
+            {
+                snapshot = null;
+                ShowUnknown("Progress is unknown", ex is OperationCanceledException ? "The local read timed out. Try Refresh." : ex.Message);
+            }
+        }
+        finally { if (request == projectRequest) RefreshControl.IsEnabled = true; }
+    }
+
+    private async void ChooseProject(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog { Title = "Choose a local project folder", Multiselect = false };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            projectPath = DataBridge.LocalPath(dialog.FolderName);
+            selected = -1; snapshot = null;
+            ProjectTitle.Text = ProjectChip.Text = new DirectoryInfo(projectPath).Name;
+            Notice.Visibility = Visibility.Collapsed;
+            await LoadProject();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { ShowNotice(ex.Message); }
+    }
+
+    private async void RefreshProject(object sender, RoutedEventArgs e)
+    {
+        if (projectPath is null) { ChooseProject(sender, e); return; }
+        await LoadProject();
+        if (ledgerPath is not null) await LoadChecks();
+    }
+
+    private void ToggleChecks(object sender, RoutedEventArgs e)
+    {
+        ChecksPanel.Visibility = ChecksPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+        if (ChecksPanel.Visibility == Visibility.Visible) ChecksPanel.BringIntoView();
+    }
+
+    private async void ChooseLedger(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Title = "Choose an app status ledger", Filter = "Status ledger (*.tsv)|*.tsv", CheckFileExists = true };
+        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ProjectProgress", "status");
+        string bundled = Path.Combine(AppContext.BaseDirectory, "status");
+        if (Directory.Exists(local)) dialog.InitialDirectory = local;
+        else if (Directory.Exists(bundled)) dialog.InitialDirectory = bundled;
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            string path = DataBridge.LocalPath(dialog.FileName);
+            string? parent = Path.GetDirectoryName(path);
+            if (!string.Equals(parent, Path.GetFullPath(local), StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(parent, Path.GetFullPath(bundled), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Choose a ledger in the app's status folder.");
+            ledgerPath = path; lastStamp = null;
+            await LoadChecks(); UpdateTimer();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { ChecksText.Text = ex.Message; }
+    }
+
+    private async Task LoadChecks()
+    {
+        if (ledgerPath is null) return;
+        int request = ++checksRequest;
+        try
+        {
+            var result = await DataBridge.ChecksAsync(ledgerPath);
+            if (request != checksRequest) return;
+            ChecksText.Text = $"{result.Verified_Count} verified · {result.Planned_Count} planned" +
+                (string.IsNullOrWhiteSpace(result.Updated_At) ? "" : $"\nUpdated {result.Updated_At}");
+            if (result.Checks.ValueKind == JsonValueKind.Array)
+                foreach (var check in result.Checks.EnumerateArray())
+                    if (check.ValueKind == JsonValueKind.Object && check.TryGetProperty("status", out var status) &&
+                        status.ValueKind == JsonValueKind.String && string.Equals(status.GetString(), "verified", StringComparison.OrdinalIgnoreCase) &&
+                        check.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
+                        ChecksText.Text += "\n" + title.GetString();
+            lastStamp = File.GetLastWriteTimeUtc(ledgerPath).Ticks;
+            ClearLedger.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        { if (request == checksRequest) { ChecksText.Text = "Checks unavailable. " + ex.Message; ClearLedger.Visibility = Visibility.Visible; } }
+    }
+
+    private async Task CheckStamp()
+    {
+        if (ledgerPath is null || !IsVisible || WindowState == WindowState.Minimized) return;
+        try
+        {
+            long stamp = File.GetLastWriteTimeUtc(ledgerPath).Ticks;
+            if (stamp != lastStamp) await LoadChecks();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ChecksText.Text = "Checks unavailable. " + ex.Message; }
+    }
+
+    private void ClearChecks(object sender, RoutedEventArgs e)
+    {
+        ledgerPath = null; lastStamp = null; checksRequest++;
+        ChecksText.Text = "No checks ledger configured.";
+        ClearLedger.Visibility = Visibility.Collapsed; UpdateTimer();
+    }
+
+    private void UpdateTimer()
+    {
+        if (ledgerPath is not null && IsVisible && WindowState != WindowState.Minimized) timer.Start();
+        else timer.Stop();
+    }
+
+    private void WindowSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (MotionActive) { StopThemeMotion(); StopLayoutMotion(); }
+        ApplyWidth(e.NewSize.Width);
+    }
+
+    internal void ApplyWidth(double width)
+    {
+        if (Track is null || Rows is null) return;
+        bool next = width < 620;
+        if (Brand is not null) Brand.Visibility = next ? Visibility.Collapsed : Visibility.Visible;
+        Track.Width = width < 550 ? 105 : next ? 155 : 206;
+        bool changed = compact != next;
+        compact = next;
+        if (changed && snapshot is not null) RenderRows();
+    }
+
+    private void ShowNotice(string text) { Notice.Text = text; Notice.Visibility = Visibility.Visible; }
+    private void CopyPrompt(object sender, RoutedEventArgs e)
+    {
+        try { Clipboard.SetText(AgentPrompt); ShowNotice("Agent prompt copied."); }
+        catch (COMException) { ShowNotice("Clipboard unavailable. Try again."); }
+    }
+
+    private void WindowHover(object sender, MouseEventArgs e)
+    {
+        if (sender is Button b) b.Background = BrushFor("SecondaryBrush");
+    }
+    private void WindowLeave(object sender, MouseEventArgs e) { if (sender is Button b) b.ClearValue(BackgroundProperty); }
+    private void CloseWindow(object sender, RoutedEventArgs e) => Close();
+    private void MinimizeWindow(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    private void MaximizeWindow(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void DragTitle(object sender, MouseButtonEventArgs e)
+    {
+        DependencyObject? current = e.OriginalSource as DependencyObject;
+        while (current is not null && current != sender)
+        {
+            if (current is System.Windows.Controls.Primitives.ButtonBase) return;
+            current = current is Visual ? VisualTreeHelper.GetParent(current) : null;
+        }
+        if (e.ClickCount == 2) { MaximizeWindow(sender, e); return; }
+        if (e.LeftButton == MouseButtonState.Pressed)
+            try { DragMove(); } catch (InvalidOperationException) { }
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+    private void SourceReady(object? sender, EventArgs e)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
+        int preference = 2;
+        _ = DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(this).Handle, 33, ref preference, sizeof(int));
+    }
+}

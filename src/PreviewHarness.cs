@@ -1,0 +1,193 @@
+#if QA_RENDER
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace ProjectProgress;
+
+internal static class PreviewHarness
+{
+    internal static async Task Run(string project, string output)
+    {
+        Directory.CreateDirectory(output);
+        if (MotionPolicy.Allows(false, false) || MotionPolicy.Allows(true, true) || !MotionPolicy.Allows(true, false))
+            throw new InvalidOperationException("Accessibility policy failed.");
+        var data = await DataBridge.SnapshotAsync(project);
+        if (data.Milestones.Length != 10 || data.Milestones.Count(m => m.Verified) != 4)
+            throw new InvalidOperationException("Unexpected synthetic fixture.");
+        string preferences = Path.Combine(output, "preferences-test.json");
+        if (!SettingsStore.Save(preferences, ViewSettings.Default)) throw new IOException("Could not initialize QA preferences.");
+        var desk = new Desk(ViewSettings.Default, preferences);
+        desk.SetSnapshot(data); desk.SelectRow(3); Capture(desk);
+        var themes = (StackPanel)desk.FindName("ThemeChoices");
+        var layouts = (StackPanel)desk.FindName("LayoutChoices");
+        MotionPolicy.TestEnabled = false;
+        for (int t = 0; t < 5; t++)
+        {
+            ((RadioButton)themes.Children[t]).IsChecked = true;
+            for (int l = 0; l < 5; l++)
+            {
+                ((RadioButton)layouts.Children[l]).IsChecked = true;
+                var state = SettingsStore.Load(preferences);
+                if (state.Theme != t + 1 || (int)state.Layout != l + 1 || desk.HasMotion)
+                    throw new InvalidOperationException($"Combination {t + 1}/{l + 1} failed.");
+            }
+        }
+        ((RadioButton)themes.Children[0]).IsChecked = true;
+        ((RadioButton)layouts.Children[0]).IsChecked = true;
+        desk.FinishMotion(); Capture(desk);
+        MotionPolicy.TestEnabled = true;
+        ((RadioButton)themes.Children[3]).IsChecked = true;
+        if (!desk.HasMotion) throw new InvalidOperationException("Fold did not start.");
+        var themeClip = new List<RenderTargetBitmap>();
+        var angles = new List<double>();
+        for (int i = 0; i < 19; i++)
+        {
+            desk.SeekMotion(i / 18.0); angles.Add(desk.FoldAngle); themeClip.Add(Capture(desk));
+        }
+
+        if (angles[0] > 1 || angles[9] < 35 || angles[18] < 85)
+            throw new InvalidOperationException($"Fold angles: {angles[0]}, {angles[9]}, {angles[18]}.");
+        ((RadioButton)themes.Children[2]).IsChecked = true;
+        desk.SeekMotion(0);
+        if (!desk.HasMotion || desk.FoldAngle > 1) throw new InvalidOperationException("Rapid fold did not restart.");
+        ((RadioButton)layouts.Children[2]).IsChecked = true;
+        desk.FinishMotion(); Capture(desk);
+        ((RadioButton)layouts.Children[4]).IsChecked = true;
+        if (!desk.HasMotion) throw new InvalidOperationException("Layout reflow did not start.");
+        var layoutClip = new List<RenderTargetBitmap>();
+        var distances = new List<double>();
+        for (int i = 0; i < 19; i++)
+        {
+            desk.SeekMotion(i / 18.0); distances.Add(desk.LayoutDistance); layoutClip.Add(Capture(desk));
+        }
+        Save(layoutClip[0], Path.Combine(output, "layout-start.png")); Save(layoutClip[9], Path.Combine(output, "layout-mid.png"));
+        if (distances[0] < 10 || distances[18] > distances[0] * .02)
+            throw new InvalidOperationException("Layout travel did not settle.");
+        ((RadioButton)layouts.Children[4]).IsChecked = true;
+        ((RadioButton)layouts.Children[3]).IsChecked = true;
+        ((RadioButton)themes.Children[1]).IsChecked = true;
+        ((RadioButton)layouts.Children[1]).IsChecked = true;
+        await Task.Delay(900);
+        bool completed = !desk.HasMotion;
+        if (!completed) throw new InvalidOperationException("Motion failed to clean up after completion.");
+        desk.SetSwitcher(true, focus: false);
+        for (int t = 0; t < 5; t++)
+        {
+            for (int l = 0; l < 5; l++)
+            {
+                ((RadioButton)themes.Children[t]).IsChecked = true;
+                ((RadioButton)layouts.Children[l]).IsChecked = true;
+                var state = SettingsStore.Load(preferences);
+                if (state.Theme != t + 1 || (int)state.Layout != l + 1 || desk.SelectedMilestone != 3)
+                    throw new InvalidOperationException("Motion-enabled combination lost selection or preferences.");
+                desk.FinishMotion(); Capture(desk);
+            }
+        }
+        if (themes.Children.OfType<RadioButton>().Any(b => !b.Focusable) || layouts.Children.OfType<RadioButton>().Any(b => !b.Focusable))
+            throw new InvalidOperationException("A switcher is not focusable.");
+        desk.SetSwitcher(false, focus: false);
+        SaveClip(themeClip, Path.Combine(output, "theme-fold.gif"), 440);
+        SaveClip(layoutClip, Path.Combine(output, "layout-reflow.gif"), 460);
+        Save(Sheet(themeClip.Where((_, i) => i is 0 or 4 or 9 or 14 or 18).ToArray(),
+                   layoutClip.Where((_, i) => i is 0 or 4 or 9 or 14 or 18).ToArray()), Path.Combine(output, "motion-filmstrip.png"));
+        var saved = SettingsStore.Load(preferences);
+        File.WriteAllText(Path.Combine(output, "qa-result.txt"),
+            $"PASS: 25 saved combinations with motion bypassed and enabled, selected milestone preserved, 3D fold angle, curved milestone flights, rapid switches, accessibility policy, natural cleanup. " +
+            $"OS ClientAreaAnimation={SystemParameters.ClientAreaAnimation}, HighContrast={SystemParameters.HighContrast}. " +
+            $"QA forced motion for evidence. Last saved={saved.Theme}/{saved.Layout}.");
+        MotionPolicy.TestEnabled = null; desk.Close();
+    }
+    private static void SaveClip(IReadOnlyList<RenderTargetBitmap> frames, string path, int durationMs)
+    {
+        var encoder = new GifBitmapEncoder();
+        foreach (var frame in frames.Concat(frames.Reverse().Skip(1).SkipLast(1))) encoder.Frames.Add(BitmapFrame.Create(frame));
+        using var buffer = new MemoryStream();
+        encoder.Save(buffer);
+        byte[] data = buffer.ToArray();
+        int header = 13 + ((data[10] & 0x80) != 0 ? 3 * (1 << ((data[10] & 7) + 1)) : 0);
+        var bytes = new List<byte>(data.Length + 20);
+        bytes.AddRange(data.Take(header));
+        bytes.AddRange(new byte[] { 0x21, 0xFF, 0x0B });
+        bytes.AddRange(System.Text.Encoding.ASCII.GetBytes("NETSCAPE2.0"));
+        bytes.AddRange(new byte[] { 3, 1, 0, 0, 0 });
+        int p = header, frameIndex = 0;
+        while (p < data.Length)
+        {
+            int marker = data[p];
+            if (marker == 0x21 && p + 7 < data.Length && data[p + 1] == 0xF9 && data[p + 2] == 4)
+            {
+                int delay = (int)Math.Round((frameIndex + 1) * durationMs / (double)(frames.Count - 1) / 10.0) - (int)Math.Round(frameIndex * durationMs / (double)(frames.Count - 1) / 10.0);
+                data[p + 4] = (byte)delay; data[p + 5] = 0; frameIndex++;
+            }
+            if (marker == 0x3B) { bytes.Add((byte)marker); break; }
+            int start = p++;
+            if (marker == 0x21) p++;
+            else if (marker == 0x2C)
+            {
+                if (p + 9 > data.Length) throw new InvalidDataException("Invalid GIF image descriptor.");
+                int flags = data[p + 8]; p += 9;
+                if ((flags & 0x80) != 0) p += 3 * (1 << ((flags & 7) + 1));
+                p++;
+            }
+            else throw new InvalidDataException("Invalid GIF block.");
+            while (p < data.Length)
+            {
+                int count = data[p++];
+                if (count == 0) break;
+                p += count;
+            }
+            if (p > data.Length) throw new InvalidDataException("Invalid GIF data.");
+            bytes.AddRange(data.AsSpan(start, p - start).ToArray());
+        }
+        File.WriteAllBytes(path, bytes.ToArray());
+    }
+    private static RenderTargetBitmap Capture(Desk desk)
+    {
+        var root = (FrameworkElement)desk.Content;
+        root.Measure(new Size(740, 425)); root.Arrange(new Rect(0, 0, 740, 425)); root.UpdateLayout();
+        var bitmap = new RenderTargetBitmap(740, 425, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(root); bitmap.Freeze(); return bitmap;
+    }
+
+    private static RenderTargetBitmap Sheet(IReadOnlyList<RenderTargetBitmap> theme, IReadOnlyList<RenderTargetBitmap> layout)
+    {
+        const int width = 1544, height = 540;
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(215, 218, 223)), null, new Rect(0, 0, width, height));
+            Label(dc, "WPF transition frames", 25, 24, 15);
+            Label(dc, "Theme · Obsidian to Porcelain · hinged fold, 440 ms", 16, 24, 52);
+            Label(dc, "Layout · Split to Board · milestone paths, 460 ms", 16, 24, 291);
+            for (int i = 0; i < 5; i++)
+            {
+                double x = 24 + i * 300;
+                dc.DrawImage(theme[i], new Rect(x, 78, 284, 163));
+                Label(dc, $"{i * 110} ms", 13, x, 244);
+                dc.DrawImage(layout[i], new Rect(x, 317, 284, 163));
+                Label(dc, $"{i * 115:0} ms", 13, x, 483);
+            }
+        }
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual); bitmap.Freeze(); return bitmap;
+    }
+
+    private static void Label(DrawingContext dc, string text, double size, double x, double y)
+    {
+        var label = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+            new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal),
+            size, new SolidColorBrush(Color.FromRgb(31, 35, 42)), 1.0);
+        dc.DrawText(label, new Point(x, y));
+    }
+
+    private static void Save(BitmapSource bitmap, string path)
+    {
+        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var stream = File.Create(path); encoder.Save(stream);
+    }
+}
+#endif
