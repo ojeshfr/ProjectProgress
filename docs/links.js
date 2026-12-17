@@ -1,7 +1,7 @@
 /* Set these to verified public ProjectProgress URLs before deployment. */
 const release = Object.freeze({
   repository: "https://github.com/ojeshfr/ProjectProgress",
-  windowsDownload: "https://github.com/ojeshfr/ProjectProgress/releases/download/v1.0.0/ProjectProgress-Flux-windows-x64.zip"
+  windowsDownload: "https://github.com/ojeshfr/ProjectProgress/releases/download/v1.0.1/ProjectProgress-Flux-v1.0.1-windows-x64.zip"
 });
 const github = value => {
   if (!value) return null;
