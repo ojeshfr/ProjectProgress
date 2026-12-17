@@ -23,7 +23,7 @@
             <Button x:Name="RefreshControl" Style="{StaticResource ActionButton}" Click="RefreshProject" Padding="7,5" AutomationProperties.Name="Refresh project">
               <Path Width="15" Height="15" Stretch="Uniform" Stroke="{DynamicResource SecondaryBrush}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M 12,5 A 5,5 0 1 0 12,10 M 12,1 L 12,5 8,5"/>
             </Button>
-            <Button x:Name="ViewControl" Style="{StaticResource ActionButton}" Click="ToggleSwitcher" Content="View" AutomationProperties.Name="Change theme and layout" Padding="8,4"/>
+            <Button x:Name="UpdateControl" Visibility="Collapsed" Style="{StaticResource ActionButton}" Click="OpenReleasePage" Content="Update available" AutomationProperties.Name="Open official release page" Padding="8,4"/><Button x:Name="ViewControl" Style="{StaticResource ActionButton}" Click="ToggleSwitcher" Content="View" AutomationProperties.Name="Change theme and layout" Padding="8,4"/>
             <Button Style="{StaticResource ActionButton}" Click="ToggleChecks" Padding="8,4" Content="Checks" AutomationProperties.Name="Show verified checks"/>
           </StackPanel>
         </Grid>
