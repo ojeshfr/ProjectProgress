@@ -3,7 +3,7 @@
 ProjectProgress is a native Windows dashboard for milestones recorded in a local project. It displays the status and evidence written in the project notes. It does not estimate effort from file counts, code size or Git history.
 
 
-[Website](https://ojeshfr.github.io/ProjectProgress/) · [Download Windows x64](https://github.com/ojeshfr/ProjectProgress/releases/download/v1.0.0/ProjectProgress-Flux-windows-x64.zip)
+[Website](https://ojeshfr.github.io/ProjectProgress/) · [Download Windows x64](https://github.com/ojeshfr/ProjectProgress/releases/download/v1.0.1/ProjectProgress-Flux-v1.0.1-windows-x64.zip)
 
 ![ProjectProgress showing synthetic milestones and evidence](fold-start.png)
 
