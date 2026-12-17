@@ -1,0 +1,30 @@
+ProjectProgress for Windows x64
+
+Requirements
+- Windows x64 with the .NET 8 Windows Desktop Runtime.
+- Read permission for the local project folder.
+
+Keep the extracted files together. Open ProjectProgress.exe, choose a local
+project folder, and select Refresh. Use View to select a theme and layout.
+
+Progress notes
+The reader checks docs/PROGRESS.md, PROGRESS.md, docs/ROADMAP.md and
+ROADMAP.md in that order. It uses the first file with recognized records.
+A checklist or a table works, for example:
+
+    | Milestone | Status | Evidence |
+    | --- | --- | --- |
+    | M0 Foundation | Verified | Local smoke test reviewed |
+    | M1 Accessibility | In progress | Keyboard review pending |
+
+The reader trusts the recorded status and displays evidence text. It does not
+open or validate the evidence. If progress is Unknown, use Copy agent prompt
+to ask your coding agent to create the note. The source README describes all
+recognized statuses and the optional Checks ledger.
+
+The app runs without administrator rights or network access. It reads project
+notes without editing them. It saves view preferences in the current user's
+local application data folder.
+
+The executable is unsigned. Follow your organization's normal review process
+if Windows displays a reputation warning.
