@@ -65,7 +65,7 @@ While a ledger is selected and the window is visible and not minimized, the app 
 
 ### Permissions and data
 
-The app runs as the current user. It requests no elevation and makes no network calls. It reads the selected local folder's recognized notes and an explicitly selected app-local ledger. Network paths and redirected or linked paths are rejected. It does not walk the project tree, edit project files, run builds or open evidence labels.
+The app runs as the current user. It requests no elevation. The dashboard works offline. Once at launch it checks the official GitHub release endpoint for a newer stable version without sending project information, settings, tokens, or telemetry. Updates are not installed automatically. It reads the selected local folder's recognized notes and an explicitly selected app-local ledger. Network paths and redirected or linked paths are rejected. It does not walk the project tree, edit project files, run builds or open evidence labels.
 
 The app writes theme and layout preferences to %LOCALAPPDATA%\ProjectProgress\StudioView.json. Keep project notes free of secrets because titles and evidence appear on screen. The helper runs locally without a command shell, with bounded output and an eight-second timeout.
 
