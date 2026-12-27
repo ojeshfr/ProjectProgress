@@ -27,8 +27,17 @@ fn doc(root:&Path,p:&str)->Result<Option<(String,bool)>,String>{
  std::fs::File::open(resolved).map_err(|_|fail())?.take(65537).read_to_end(&mut bytes).map_err(|_|fail())?;
  // A line cut at the size limit could lose its qualifier and read as verified.
  let cut=bytes.len()>65536;
- if cut{bytes.truncate(bytes.iter().rposition(|&b|b==b'\n').unwrap_or(0));}
- Ok(Some((String::from_utf8_lossy(&bytes).into_owned(),cut)))
+ let text=if bytes.starts_with(&[0xff,0xfe])||bytes.starts_with(&[0xfe,0xff]){
+  let le=bytes[0]==0xff;
+  if !cut&&(bytes.len()-2)%2!=0{return Err(format!("Invalid UTF-16 in {p}; overall progress is unknown."))}
+  let mut units:Vec<u16>=bytes[2..].chunks_exact(2).map(|c|if le{u16::from_le_bytes([c[0],c[1]])}else{u16::from_be_bytes([c[0],c[1]])}).collect();
+  if cut{units.truncate(units.iter().rposition(|&u|u==10).map(|i|i+1).unwrap_or(0));}
+  String::from_utf16(&units).map_err(|_|format!("Invalid UTF-16 in {p}; overall progress is unknown."))?
+ }else{
+  if cut{bytes.truncate(bytes.iter().rposition(|&b|b==b'\n').unwrap_or(0));}
+  String::from_utf8_lossy(&bytes).into_owned()
+ };
+ Ok(Some((text,cut)))
 }
 fn new(id:&str,title:&str,status:&str,evidence:&str,verified:bool)->Milestone{
  Milestone{id:id.into(),title:title.chars().take(240).collect(),status:status.chars().take(100).collect(),evidence:evidence.chars().take(500).collect(),verified}
@@ -127,6 +136,28 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn utf16_priority_and_malformed(){
+  let dir=std::env::current_dir().unwrap().join(format!("utf16-source-{}",std::process::id()));
+  std::fs::create_dir_all(dir.join("docs")).unwrap();
+  std::fs::write(dir.join("PROGRESS.md"),"- [x] Lower\n").unwrap();
+  let p=dir.join("docs/PROGRESS.md");
+  for le in [true,false] {
+   let mut bytes=if le{vec![0xff,0xfe]}else{vec![0xfe,0xff]};
+   for u in "- [ ] Pending\n".encode_utf16(){bytes.extend(if le{u.to_le_bytes()}else{u.to_be_bytes()});}
+   std::fs::write(&p,&bytes).unwrap();
+   let x=read_project(&dir).unwrap();assert_eq!((x.completed(),x.milestones.len()),(0,1));assert!(x.source.contains("docs/PROGRESS.md"));
+  }
+  for bytes in [vec![0xff,0xfe,0x41],vec![0xff,0xfe,0x00,0xd8],vec![0xfe,0xff,0xd8,0x00]] {
+   std::fs::write(&p,bytes).unwrap();assert!(read_project(&dir).unwrap_err().contains("Invalid UTF-16"));
+  }
+  std::fs::write(&p,"- [ ] UTF8\n").unwrap();assert_eq!(read_project(&dir).unwrap().completed(),0);
+  std::fs::remove_file(p).unwrap();std::fs::remove_file(dir.join("PROGRESS.md")).unwrap();std::fs::remove_dir(dir.join("docs")).unwrap();std::fs::remove_dir(dir).unwrap();
+ }
+ #[test]fn utf16_cut_drops_incomplete_line(){
+  let dir=std::env::current_dir().unwrap().join(format!("utf16-cut-{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();
+  let p=dir.join("PROGRESS.md");let text=format!("- [ ] Kept\n{}","x".repeat(40000));let mut bytes=vec![0xff,0xfe];for u in text.encode_utf16(){bytes.extend(u.to_le_bytes());}std::fs::write(&p,bytes).unwrap();
+  let x=read_project(&dir).unwrap();assert!(x.truncated);assert_eq!((x.completed(),x.milestones.len()),(0,1));std::fs::remove_file(p).unwrap();std::fs::remove_dir(dir).unwrap();
+ }
  #[test]fn unreadable_priority_source_does_not_fall_back_to_complete(){
   let dir=std::env::current_dir().unwrap().join(format!("priority-source-{}",std::process::id()));
   std::fs::create_dir_all(dir.join("docs/PROGRESS.md")).unwrap();
