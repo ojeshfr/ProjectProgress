@@ -20,6 +20,7 @@ internal static class PreviewHarness
             throw new InvalidOperationException("Unexpected synthetic fixture.");
         string preferences = Path.Combine(output, "preferences-test.json");
         if (!SettingsStore.Save(preferences, ViewSettings.Default)) throw new IOException("Could not initialize QA preferences.");
+        CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3); Capture(desk);
         var themes = (StackPanel)desk.FindName("ThemeChoices");
@@ -101,6 +102,23 @@ internal static class PreviewHarness
             $"QA forced motion for evidence. Last saved={saved.Theme}/{saved.Layout}.");
         MotionPolicy.TestEnabled = null; desk.Close();
     }
+    private static void CheckPartialData(Snapshot data, string preferences)
+    {
+        if (data.Truncated) throw new InvalidOperationException("The demo was reported as partial.");
+        MotionPolicy.TestEnabled = false;
+        var desk = new Desk(ViewSettings.Default, preferences);
+        var track = (Grid)desk.FindName("Track");
+        var caption = (TextBlock)desk.FindName("ProgressCaption");
+        desk.SetSnapshot(data with { Truncated = true });
+        ((RadioButton)((StackPanel)desk.FindName("ThemeChoices")).Children[1]).IsChecked = true;
+        if (track.Visibility != Visibility.Collapsed || !caption.Text.Contains("overall progress unknown"))
+            throw new InvalidOperationException("Partial data was shown as exact progress.");
+        desk.SetSnapshot(data);
+        if (track.Visibility != Visibility.Visible || caption.Text != "4 of 10 milestones · verified locally")
+            throw new InvalidOperationException("Complete data did not restore exact progress.");
+        desk.Close();
+    }
+
     private static void SaveClip(IReadOnlyList<RenderTargetBitmap> frames, string path, int durationMs)
     {
         var encoder = new GifBitmapEncoder();

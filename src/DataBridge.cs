@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace ProjectProgress;
 
 public sealed record Milestone(string Id, string Title, string Status, string Evidence, bool Verified);
-public sealed record Snapshot(string Title, string Source, Milestone[] Milestones);
+public sealed record Snapshot(string Title, string Source, Milestone[] Milestones, bool Truncated = false);
 public sealed record ChecksResult(string Updated_At, JsonElement Checks, int Verified_Count, int Planned_Count);
 
 internal static class DataBridge

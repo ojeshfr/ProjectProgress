@@ -32,7 +32,7 @@ fn run(args:Vec<OsString>)->Result<String,String>{
   Some("snapshot")=>{
    let s=progress_core::read_project(path)?;
    let ms=s.milestones.iter().map(|m|format!(r#"{{"id":{},"title":{},"status":{},"evidence":{},"verified":{}}}"#,quoted(&m.id),quoted(&m.title),quoted(&m.status),quoted(&m.evidence),m.verified)).collect::<Vec<_>>().join(",");
-   Ok(format!(r#"{{"title":{},"source":{},"milestones":[{}]}}"#,quoted(&s.title),quoted(&s.source),ms))
+   Ok(format!(r#"{{"title":{},"source":{},"milestones":[{}],"truncated":{}}}"#,quoted(&s.title),quoted(&s.source),ms,s.truncated))
   }
   Some("checks")=>{
    let exe=env::current_exe().map_err(|_|"Could not locate the data bridge.".to_owned())?;
@@ -58,6 +58,16 @@ fn main(){
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn escape_controls(){assert_eq!(quoted("a\"\\\n\t\r\0中"),r#""a\"\\\u000a\u0009\u000d\u0000中""#);}
+ #[test]fn snapshot_json_reports_truncation(){
+  let dir=env::current_dir().unwrap().join(format!("release-json-{}",std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  for (count,end) in [(1,r#"],"truncated":false}"#),(151,r#"],"truncated":true}"#)]{
+   std::fs::write(dir.join("PROGRESS.md"),"- [x] A\n".repeat(count)).unwrap();
+   let json=run(vec!["snapshot".into(),dir.clone().into_os_string()]).unwrap();
+   assert!(json.ends_with(end),"{count}");
+  }
+  std::fs::remove_dir_all(dir).unwrap();
+ }
  #[cfg(windows)]#[test]fn ledger_is_scoped(){
   let d=Path::new(r"D:\App");
   assert!(approved_ledger(Path::new(r"D:\App\status\check.tsv"),d,None));

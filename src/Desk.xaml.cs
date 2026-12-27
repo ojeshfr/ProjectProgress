@@ -51,7 +51,9 @@ public partial class Desk : Window
         }
         UnknownPanel.Visibility = Notice.Visibility = Visibility.Collapsed;
         int verified = data.Milestones.Count(m => m.Verified);
-        ProgressCaption.Text = $"{verified} of {data.Milestones.Length} milestones · verified locally";
+        ProgressCaption.Text = data.Truncated
+            ? $"Partial data · {verified} verified among {data.Milestones.Length} milestones read · overall progress unknown"
+            : $"{verified} of {data.Milestones.Length} milestones · verified locally";
         selected = Math.Clamp(selected, -1, data.Milestones.Length - 1);
         if (viewSettings.Layout != LayoutMode.Focus && selected < 0) selected = 0;
         DrawTrack(verified, data.Milestones.Length);
@@ -71,6 +73,8 @@ public partial class Desk : Window
 
     private void DrawTrack(int verified, int total)
     {
+        // A bar over partial data would read as exact completion. Theme and motion redraws pass through here too.
+        if (snapshot?.Truncated == true) total = 0;
         Track.Visibility = total == 0 ? Visibility.Collapsed : Visibility.Visible;
         Track.Children.Clear();
         Track.ColumnDefinitions.Clear();

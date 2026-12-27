@@ -1,5 +1,6 @@
 use std::{io::Read,path::Path};
-#[derive(Clone,Debug)] pub struct Snapshot{pub title:String,pub source:String,pub milestones:Vec<Milestone>}
+// truncated: a read limit left notes unexamined or records unlisted, so counts must not be read as overall completion.
+#[derive(Clone,Debug)] pub struct Snapshot{pub title:String,pub source:String,pub milestones:Vec<Milestone>,pub truncated:bool}
 #[derive(Clone,Debug)] pub struct Milestone{pub id:String,pub title:String,pub status:String,pub evidence:String,pub verified:bool}
 impl Snapshot { pub fn completed(&self)->usize {self.milestones.iter().filter(|x|x.verified).count()} }
 fn allowed(p:&Path)->bool{
@@ -10,15 +11,17 @@ fn allowed(p:&Path)->bool{
  }
  !m.file_type().is_symlink()
 }
-fn doc(root:&Path,p:&str)->Option<String>{
+// Returns the text read and whether the file went past the size limit.
+fn doc(root:&Path,p:&str)->Option<(String,bool)>{
  let joined=root.join(p); if !allowed(&joined)||!joined.parent().is_some_and(allowed){return None}
  let p=root.join(p).canonicalize().ok()?;
  if !p.starts_with(root)||!p.is_file(){return None}
  let mut bytes=vec![];
  std::fs::File::open(p).ok()?.take(65537).read_to_end(&mut bytes).ok()?;
  // A line cut at the size limit could lose its qualifier and read as verified.
- if bytes.len()>65536{bytes.truncate(bytes.iter().rposition(|&b|b==b'\n').unwrap_or(0));}
- Some(String::from_utf8_lossy(&bytes).into_owned())
+ let cut=bytes.len()>65536;
+ if cut{bytes.truncate(bytes.iter().rposition(|&b|b==b'\n').unwrap_or(0));}
+ Some((String::from_utf8_lossy(&bytes).into_owned(),cut))
 }
 fn new(id:&str,title:&str,status:&str,evidence:&str,verified:bool)->Milestone{
  Milestone{id:id.into(),title:title.chars().take(240).collect(),status:status.chars().take(100).collect(),evidence:evidence.chars().take(500).collect(),verified}
@@ -36,12 +39,22 @@ pub fn read_project(root:&Path)->Result<Snapshot,String>{
  let root=root.canonicalize().map_err(|_|"Project folder not found or not accessible.".to_owned())?;
  if !root.is_dir(){return Err("Choose a directory, not a file.".into())}
  let title=root.file_name().map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||"Project".into());
- let mut out=Snapshot{title,source:"No structured evidence. Add a status table or checklist to docs/PROGRESS.md.".into(),milestones:vec![]};
+ let mut out=Snapshot{title,source:"No structured evidence. Add a status table or checklist to docs/PROGRESS.md.".into(),milestones:vec![],truncated:false};
  for p in ["docs/PROGRESS.md","PROGRESS.md","docs/ROADMAP.md","ROADMAP.md"]{
-  if let Some(raw)=doc(&root,p){
-   let rows=parse(&raw);
-   if !rows.is_empty(){out.source=format!("Recorded in {p}. Completion is by recorded item count, not effort.");out.milestones=rows;break}
+  if let Some((raw,cut))=doc(&root,p){
+   // Stays set when falling back: the oversized file may hold open items past the limit.
+   out.truncated|=cut;
+   let mut rows=parse(&raw);
+   if !rows.is_empty(){
+    out.truncated|=rows.len()>150;
+    rows.truncate(150);
+    out.source=format!("Recorded in {p}. Completion is by recorded item count, not effort.");out.milestones=rows;break
+   }
   }
+ }
+ if out.truncated{
+  out.source=if out.milestones.is_empty(){"A notes file exceeds the 64 KiB read limit and no milestones were found in the part read. Overall progress is unknown."}
+   else{"Partial data: a read limit was reached, so overall progress is unknown."}.into();
  }
  Ok(out)
 }
@@ -102,7 +115,6 @@ fn parse(raw:&str)->Vec<Milestone>{
    out.push(new(id,name,raw_status,f.get(2).copied().unwrap_or(""),yes));
   }
  }
- if out.len()>=150{break}
  }
  out
 }
@@ -150,6 +162,47 @@ fn parse(raw:&str)->Vec<Milestone>{
   std::fs::write(&p,raw).unwrap();
   assert_eq!(read_project(&dir).unwrap().milestones.len(),1);
   std::fs::remove_file(p).unwrap();std::fs::remove_dir(dir).unwrap();
+ }
+ fn notes(name:&str,files:&[(&str,&str)])->Snapshot{
+  let dir=std::env::current_dir().unwrap().join(format!("release-{name}-{}",std::process::id()));
+  std::fs::create_dir_all(dir.join("docs")).unwrap();
+  for (p,raw) in files{std::fs::write(dir.join(p),raw).unwrap();}
+  let x=read_project(&dir).unwrap();
+  std::fs::remove_dir_all(dir).unwrap();x
+ }
+ fn summary(x:&Snapshot)->(usize,usize,bool){(x.completed(),x.milestones.len(),x.truncated)}
+ #[test]fn normal_notes_are_complete_data(){
+  let x=notes("normal",&[("docs/PROGRESS.md","- [x] A\n- [ ] B\n")]);
+  assert_eq!(summary(&x),(1,2,false));
+  assert!(x.source.contains("Completion is by recorded item count"));
+ }
+ #[test]fn size_limit_is_flagged(){
+  let head="- [x] A\n";
+  let exact=format!("{head}{}","x".repeat(65536-head.len()));
+  assert_eq!(summary(&notes("size-exact",&[("PROGRESS.md",&exact)])),(1,1,false));
+  let over=format!("{exact}\n- [ ] Unresolved\n");
+  let x=notes("size-over",&[("PROGRESS.md",&over)]);
+  assert_eq!(summary(&x),(1,1,true));
+  assert!(x.source.starts_with("Partial data"));
+ }
+ #[test]fn item_limit_is_flagged(){
+  let full="- [x] A\n".repeat(150);
+  assert_eq!(summary(&notes("items-exact",&[("PROGRESS.md",&full)])),(150,150,false));
+  let prose=format!("{full}Closing notes.\n");
+  assert_eq!(summary(&notes("items-prose",&[("PROGRESS.md",&prose)])),(150,150,false));
+  for (name,extra) in [("items-task","- [ ] Unresolved\n"),("items-row","| Unresolved | Blocked |\n")]{
+   assert_eq!(summary(&notes(name,&[("PROGRESS.md",&format!("{full}{extra}"))])),(150,150,true));
+  }
+ }
+ #[test]fn oversized_file_without_records_taints_fallback(){
+  let big="x".repeat(65537)+"\n- [ ] Unresolved\n";
+  let x=notes("fallback",&[("docs/PROGRESS.md",&big),("PROGRESS.md","- [x] A\n")]);
+  assert_eq!(summary(&x),(1,1,true));
+  let x=notes("fallback-none",&[("docs/PROGRESS.md",&big)]);
+  assert_eq!(summary(&x),(0,0,true));
+  assert!(x.source.contains("no milestones were found"));
+  let x=notes("priority",&[("docs/PROGRESS.md","- [x] A\n"),("PROGRESS.md",&big)]);
+  assert_eq!(summary(&x),(1,1,false));
  }
  #[test]fn tiny_and_large_have_same_count(){
   let dir=std::env::current_dir().unwrap().join(format!("release-fixture-{}",std::process::id()));
