@@ -15,7 +15,9 @@ fn doc(root:&Path,p:&str)->Option<String>{
  let p=root.join(p).canonicalize().ok()?;
  if !p.starts_with(root)||!p.is_file(){return None}
  let mut bytes=vec![];
- std::fs::File::open(p).ok()?.take(65536).read_to_end(&mut bytes).ok()?;
+ std::fs::File::open(p).ok()?.take(65537).read_to_end(&mut bytes).ok()?;
+ // A line cut at the size limit could lose its qualifier and read as verified.
+ if bytes.len()>65536{bytes.truncate(bytes.iter().rposition(|&b|b==b'\n').unwrap_or(0));}
  Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 fn new(id:&str,title:&str,status:&str,evidence:&str,verified:bool)->Milestone{
@@ -43,24 +45,62 @@ pub fn read_project(root:&Path)->Result<Snapshot,String>{
  }
  Ok(out)
 }
+// Returns the checkbox mark and text of a Markdown task list line.
+fn task(l:&str)->Option<(char,&str)>{
+ let number=l.trim_start_matches(|c:char|c.is_ascii_digit());
+ let rest=if number.len()<l.len(){number.strip_prefix(['.',')'])?}else{l.strip_prefix(['-','*','+'])?};
+ let mut c=rest.strip_prefix(" [")?.chars();
+ let mark=c.next()?;
+ let text=c.as_str().strip_prefix(']')?.trim();
+ (matches!(mark,'x'|'X'|' '|'-'|'~'|'/')&&!text.is_empty()).then_some((mark,text))
+}
+// Returns the character, run length and remainder of a code fence line.
+fn fence(l:&str)->Option<(char,usize,&str)>{
+ let c=l.chars().next().filter(|&c|c=='`'||c=='~')?;
+ let rest=l.trim_start_matches(c);
+ let n=l.len()-rest.len();
+ (n>=3).then_some((c,n,rest.trim()))
+}
+fn separator(l:&str)->bool{l.starts_with('|')&&l.contains('-')&&l.chars().all(|c|matches!(c,'|'|'-'|':'|' '|'\t'))}
 fn parse(raw:&str)->Vec<Milestone>{
- const STATES:&[&str]=&["verified locally","verified","implemented","tested","complete","completed","done","in progress","blocked","not started","deferred","pending","open","todo","planned"];
+ const STATES:&[&str]=&["verified locally","verified","implemented","tested","complete","completed","done","in progress","blocked","not started","deferred","pending","open","todo","planned","failed","rolled back","reverted"];
  let mut out=vec![];
- for l in raw.lines(){
- let l=l.trim();
- if let Some(v)=l.strip_prefix("- [x]").or_else(||l.strip_prefix("- [X]")){if !v.trim().is_empty(){out.push(new("",v.trim(),"Done","",true));}}
- else if let Some(v)=l.strip_prefix("- [ ]"){if !v.trim().is_empty(){out.push(new("",v.trim(),"Open","",false));}}
- else if l.starts_with('|'){
- let f:Vec<_>=l.trim_matches('|').split('|').map(|s|s.trim().trim_matches('*')).collect();
- if f.len()>=2&&!f[0].is_empty(){
- let status=f[1].to_ascii_lowercase();
- let recognized=STATES.contains(&status.as_str()) || status.starts_with("verified locally") || status.starts_with("implemented,");
- if recognized{
- let yes=["done","complete","completed","verified","verified locally"].contains(&status.as_str())
- || status.starts_with("verified locally") || status.starts_with("implemented, verified locally")||status.starts_with("implemented, tested, verified locally");
- let (id,name)=f[0].split_once(' ').filter(|(prefix,_)|prefix.starts_with('M')&&prefix.as_bytes().get(1).is_some_and(u8::is_ascii_digit)).unwrap_or(("",f[0]));
- out.push(new(id,name,f[1],f.get(2).copied().unwrap_or(""),yes));
- }}
+ let mut code:Option<(char,usize)>=None;
+ // table: inside a pipe table. status_table: its second header cell is "Status".
+ let (mut table,mut status_table)=(false,false);
+ let mut lines=raw.trim_start_matches('\u{feff}').lines().map(str::trim).peekable();
+ while let Some(l)=lines.next(){
+ if let Some((c,n))=code{
+  if fence(l).is_some_and(|(d,m,rest)|d==c&&m>=n&&rest.is_empty()){code=None}
+  continue
+ }
+ if let Some((c,n,info))=fence(l){
+  if c=='~'||!info.contains('`'){code=Some((c,n));table=false;status_table=false;continue}
+ }
+ if !l.starts_with('|'){
+  table=false;status_table=false;
+  if let Some((mark,v))=task(l){
+   let done=mark=='x'||mark=='X';
+   out.push(new("",v,if done{"Done"}else{"Open"},"",done));
+  }
+ }else if !separator(l){
+  let f:Vec<_>=l.trim_matches('|').split('|').map(|s|s.trim().trim_matches('*')).collect();
+  if !table&&lines.peek().is_some_and(|n|separator(n)){
+   table=true;status_table=f.get(1).is_some_and(|h|h.eq_ignore_ascii_case("status"));
+   continue
+  }
+  table=true;
+  let raw_status=f.get(1).copied().unwrap_or("");
+  let status=raw_status.to_ascii_lowercase();
+  // Every row of a status table counts, so an unfamiliar status cannot drop out of the total.
+  let recognized=status_table||STATES.iter().any(|s|status.strip_prefix(s)
+   .is_some_and(|rest|!rest.starts_with(|c:char|c.is_alphanumeric())));
+  if recognized&&!f[0].is_empty(){
+   let yes=["done","complete","completed","verified","verified locally",
+    "implemented, verified locally","implemented, tested, verified locally"].contains(&status.as_str());
+   let (id,name)=f[0].split_once(' ').filter(|(prefix,_)|prefix.starts_with('M')&&prefix.as_bytes().get(1).is_some_and(u8::is_ascii_digit)).unwrap_or(("",f[0]));
+   out.push(new(id,name,raw_status,f.get(2).copied().unwrap_or(""),yes));
+  }
  }
  if out.len()>=150{break}
  }
@@ -68,6 +108,49 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn qualified_verification_is_not_credit(){
+  let rows=parse("| A | Verified locally | accepted |\n| B | Verified locally, but tests failed | failure |\n| C | Implemented, verified locally, but rolled back | regression |\n| D | Implemented, tested, verified locally | accepted |\n");
+  assert_eq!(rows.len(),4);
+  assert_eq!(rows.iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true,false,false,true]);
+ }
+ fn credit(raw:&str)->Vec<bool>{parse(raw).iter().map(|m|m.verified).collect()}
+ #[test]fn rollback_and_failure_stay_in_the_total(){
+  for s in ["Failed","Rolled back","Reverted","Verified, but rolled back","Verified (tests failed)",
+   "Complete - reverted","Done but failing","Verified locally, but tests failed","Verified."]{
+   assert_eq!(credit(&format!("| A | {s} |\n")),vec![false],"{s}");
+  }
+ }
+ #[test]fn status_table_counts_every_row(){
+  let raw="| Milestone | **Status** | Evidence |\n| :--- | ---: | --- |\n| A | Verified | ok |\n| B | Broken | |\n| C | **Verified** but regressed | |\n| D | | |\n| E |\n";
+  assert_eq!(credit(raw),vec![true,false,false,false,false]);
+ }
+ #[test]fn headers_and_other_tables_are_not_milestones(){
+  assert!(parse("| Name | Open questions |\n| --- | --- |\n| A | none |\n").is_empty());
+  assert!(parse("| A | Openness |\n| B | Donez |\n").is_empty());
+ }
+ #[test]fn exact_positive_statuses_earn_credit(){
+  for s in ["Done","complete","COMPLETED","Verified","**Verified**","Verified locally",
+   "Implemented, verified locally","Implemented, tested, verified locally"]{
+   assert_eq!(credit(&format!("| A | {s} |\n")),vec![true],"{s}");
+  }
+ }
+ #[test]fn every_task_marker_counts(){
+  let raw="\u{feff}- [ ] A\n* [ ] B\n+ [ ] C\n1. [ ] D\n2) [ ] E\n- [-] F\n- [~] G\n- [/] H\n- [x] I\n* [X] J\n- [link](x)\n";
+  assert_eq!(credit(raw),[vec![false;8],vec![true;2]].concat());
+ }
+ #[test]fn fenced_examples_earn_nothing(){
+  let raw="````md\n- [x] A\n```\n| B | Verified |\n````\n~~~\n- [x] C\n~~~\n- [ ] D\n";
+  assert_eq!(credit(raw),vec![false]);
+ }
+ #[test]fn line_cut_at_limit_earns_nothing(){
+  let dir=std::env::current_dir().unwrap().join(format!("release-cut-{}",std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();let p=dir.join("PROGRESS.md");
+  let (head,cut)=("- [ ] Kept\n","| B | Verified");
+  let raw=format!("{head}{}\n{cut} but rolled back |\n","x".repeat(65536-head.len()-cut.len()-1));
+  std::fs::write(&p,raw).unwrap();
+  assert_eq!(read_project(&dir).unwrap().milestones.len(),1);
+  std::fs::remove_file(p).unwrap();std::fs::remove_dir(dir).unwrap();
+ }
  #[test]fn tiny_and_large_have_same_count(){
   let dir=std::env::current_dir().unwrap().join(format!("release-fixture-{}",std::process::id()));
   let tiny=dir.join("tiny");let large=dir.join("large");let unknown=dir.join("unknown");
