@@ -12,16 +12,23 @@ fn allowed(p:&Path)->bool{
  !m.file_type().is_symlink()
 }
 // Returns the text read and whether the file went past the size limit.
-fn doc(root:&Path,p:&str)->Option<(String,bool)>{
- let joined=root.join(p); if !allowed(&joined)||!joined.parent().is_some_and(allowed){return None}
- let p=root.join(p).canonicalize().ok()?;
- if !p.starts_with(root)||!p.is_file(){return None}
+fn doc(root:&Path,p:&str)->Result<Option<(String,bool)>,String>{
+ let joined=root.join(p);
+ match std::fs::symlink_metadata(&joined){
+  Ok(_)=>{},
+  Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+  Err(_)=>return Err(format!("Cannot inspect {p}; overall progress is unknown.")),
+ }
+ let fail=||format!("Cannot safely read {p}; overall progress is unknown.");
+ if !allowed(&joined)||!joined.parent().is_some_and(allowed){return Err(fail())}
+ let resolved=joined.canonicalize().map_err(|_|fail())?;
+ if !resolved.starts_with(root)||!resolved.is_file(){return Err(fail())}
  let mut bytes=vec![];
- std::fs::File::open(p).ok()?.take(65537).read_to_end(&mut bytes).ok()?;
+ std::fs::File::open(resolved).map_err(|_|fail())?.take(65537).read_to_end(&mut bytes).map_err(|_|fail())?;
  // A line cut at the size limit could lose its qualifier and read as verified.
  let cut=bytes.len()>65536;
  if cut{bytes.truncate(bytes.iter().rposition(|&b|b==b'\n').unwrap_or(0));}
- Some((String::from_utf8_lossy(&bytes).into_owned(),cut))
+ Ok(Some((String::from_utf8_lossy(&bytes).into_owned(),cut)))
 }
 fn new(id:&str,title:&str,status:&str,evidence:&str,verified:bool)->Milestone{
  Milestone{id:id.into(),title:title.chars().take(240).collect(),status:status.chars().take(100).collect(),evidence:evidence.chars().take(500).collect(),verified}
@@ -41,7 +48,7 @@ pub fn read_project(root:&Path)->Result<Snapshot,String>{
  let title=root.file_name().map(|x|x.to_string_lossy().into_owned()).unwrap_or_else(||"Project".into());
  let mut out=Snapshot{title,source:"No structured evidence. Add a status table or checklist to docs/PROGRESS.md.".into(),milestones:vec![],truncated:false};
  for p in ["docs/PROGRESS.md","PROGRESS.md","docs/ROADMAP.md","ROADMAP.md"]{
-  if let Some((raw,cut))=doc(&root,p){
+  if let Some((raw,cut))=doc(&root,p)?{
    // Stays set when falling back: the oversized file may hold open items past the limit.
    out.truncated|=cut;
    let mut rows=parse(&raw);
@@ -120,6 +127,17 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn unreadable_priority_source_does_not_fall_back_to_complete(){
+  let dir=std::env::current_dir().unwrap().join(format!("priority-source-{}",std::process::id()));
+  std::fs::create_dir_all(dir.join("docs/PROGRESS.md")).unwrap();
+  std::fs::write(dir.join("PROGRESS.md"),"- [x] Lower priority\n").unwrap();
+  let err=read_project(&dir).unwrap_err();
+  assert!(err.contains("docs/PROGRESS.md"));
+  std::fs::remove_file(dir.join("PROGRESS.md")).unwrap();
+  std::fs::remove_dir(dir.join("docs/PROGRESS.md")).unwrap();
+  std::fs::remove_dir(dir.join("docs")).unwrap();
+  std::fs::remove_dir(dir).unwrap();
+ }
  #[test]fn qualified_verification_is_not_credit(){
   let rows=parse("| A | Verified locally | accepted |\n| B | Verified locally, but tests failed | failure |\n| C | Implemented, verified locally, but rolled back | regression |\n| D | Implemented, tested, verified locally | accepted |\n");
   assert_eq!(rows.len(),4);
