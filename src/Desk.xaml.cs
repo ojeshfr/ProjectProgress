@@ -237,7 +237,7 @@ public partial class Desk : Window
             if (request == projectRequest)
             {
                 snapshot = null;
-                ShowUnknown("Progress is unknown", ex is OperationCanceledException ? "The local read timed out. Try Refresh." : ex.Message);
+                ShowUnknown("Progress is unknown", DataBridge.SnapshotFailureMessage(ex));
             }
         }
         finally { if (request == projectRequest) RefreshControl.IsEnabled = true; }

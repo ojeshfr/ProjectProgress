@@ -11,6 +11,15 @@ Is(VersionTest(Json("v2.0.0", draft:true)) is null && VersionTest(Json("v2.0.0",
 Is(VersionTest(Json("v2.0.0-beta.2")) is null && VersionTest(Json("v02.0.0")) is null, "noncanonical stable versions ignored");
 Is(VersionTest("{") is null && VersionTest("{\"tag_name\":\"v2.0.0\"}") is null, "broken or incomplete metadata");
 Is(VersionTest(Json("v2.0.0"), "1.0.1-beta") is null, "unrecognized installed version");
+string unavailable = DataBridge.FailureMessage("snapshot");
+Is(unavailable.Contains("project notes", StringComparison.OrdinalIgnoreCase) &&
+   unavailable.Contains("Refresh", StringComparison.Ordinal) &&
+   !unavailable.Contains(":\\", StringComparison.Ordinal), "project read failure gives a safe retry");
+Is(DataBridge.FailureMessage("checks").Contains("selection", StringComparison.Ordinal), "other helper failures remain generic");
+string hiddenPath = @"C:\synthetic-private\notes.md";
+string safeFailure = DataBridge.SnapshotFailureMessage(new IOException("Cannot read " + hiddenPath));
+Is(safeFailure == DataBridge.FailureMessage("snapshot") && !safeFailure.Contains(hiddenPath, StringComparison.Ordinal), "snapshot exception does not reveal a path");
+Is(DataBridge.SnapshotFailureMessage(new OperationCanceledException()) == "The local read timed out. Try Refresh.", "snapshot timeout remains distinct");
 using var fixedResponse = new HttpClient(new Handler(HttpStatusCode.OK, Json("v2.0.0")));
 Is(await ReleaseCheck.CheckAsync(fixedResponse,"1.0.1", default) == "v2.0.0", "fixed endpoint and response path");
 foreach (var status in new[] { HttpStatusCode.Forbidden, HttpStatusCode.NotFound, HttpStatusCode.MovedPermanently, HttpStatusCode.ServiceUnavailable })

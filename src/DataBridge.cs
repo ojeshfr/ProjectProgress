@@ -45,6 +45,15 @@ internal static class DataBridge
         return await Read<ChecksResult>("checks", full);
     }
 
+    internal static string FailureMessage(string operation) => operation == "snapshot"
+        ? "Project data is unavailable. Check access to the project notes, then select Refresh."
+        : "The local data helper could not read the selection.";
+
+    internal static string SnapshotFailureMessage(Exception error) =>
+        error is OperationCanceledException
+            ? "The local read timed out. Try Refresh."
+            : FailureMessage("snapshot");
+
     private static async Task<T> Read<T>(string operation, string path)
     {
         string helper = Path.Combine(AppContext.BaseDirectory, "ProjectProgressData.exe");
@@ -64,10 +73,10 @@ internal static class DataBridge
             var stdout = ReadBounded(process.StandardOutput, 262144, timeout.Token);
             var stderr = ReadBounded(process.StandardError, 8192, timeout.Token);
             await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(timeout.Token));
-            if (process.ExitCode != 0) throw new IOException("The local data helper could not read the selection.");
+            if (process.ExitCode != 0) throw new IOException(FailureMessage(operation));
             using var json = JsonDocument.Parse(await stdout);
             if (json.RootElement.TryGetProperty("error", out var error))
-                throw new IOException(error.GetString() ?? "The selection could not be read.");
+                throw new IOException(FailureMessage(operation));
             return JsonSerializer.Deserialize<T>(await stdout, Options) ?? throw new IOException("Invalid helper response.");
         }
         catch
