@@ -77,8 +77,8 @@ public partial class Desk : Window
         UnknownPanel.Visibility = Notice.Visibility = Visibility.Collapsed;
         int verified = data.Milestones.Count(m => m.Verified);
         ProgressCaption.Text = data.Truncated
-            ? $"Partial data · {verified} verified among {data.Milestones.Length} milestones read · overall progress unknown"
-            : $"{verified} of {data.Milestones.Length} milestones · verified locally";
+            ? $"Partial data · {verified} recorded complete among {data.Milestones.Length} milestones read · overall progress unknown"
+            : $"{verified} of {data.Milestones.Length} milestones · recorded complete";
         selected = Math.Clamp(selected, -1, data.Milestones.Length - 1);
         if (viewSettings.Layout != LayoutMode.Focus && selected < 0) selected = 0;
         DrawTrack(verified, data.Milestones.Length);
@@ -123,7 +123,7 @@ public partial class Desk : Window
             part.Margin = new Thickness(0, 0, i == parts - 1 ? 0 : 3, 0);
             Grid.SetColumn(part, i); Track.Children.Add(part);
         }
-        System.Windows.Automation.AutomationProperties.SetName(Track, total == 0 ? "Progress unknown" : $"{verified} of {total} milestones verified");
+        System.Windows.Automation.AutomationProperties.SetName(Track, total == 0 ? "Progress unknown" : $"{verified} of {total} milestones recorded complete");
     }
     internal void SelectRow(int index)
     {
@@ -161,6 +161,9 @@ public partial class Desk : Window
         Rows.Children.Insert(index, BuildRow(index));
     }
 
+    private static string DisplayStatus(Milestone milestone) =>
+        string.IsNullOrWhiteSpace(milestone.Status) ? "Unknown" : milestone.Status;
+
     private Border BuildRow(int index)
     {
         var milestone = snapshot!.Milestones[index];
@@ -173,7 +176,7 @@ public partial class Desk : Window
         row.Children.Add(MakeStatusIcon(milestone.Verified, milestone.Status));
         var labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 5, 8, 5) };
         labels.Children.Add(new TextBlock { Text = milestone.Title, FontSize = 14, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
-        string status = milestone.Verified ? "Verified" : string.IsNullOrWhiteSpace(milestone.Status) ? "Unknown" : milestone.Status;
+        string status = DisplayStatus(milestone);
         if (compact) labels.Children.Add(new TextBlock { Text = status, FontSize = 12, Foreground = BrushFor("SecondaryBrush"), Margin = new Thickness(0, 2, 0, 0) });
         Grid.SetColumn(labels, 1); row.Children.Add(labels);
         if (!compact)

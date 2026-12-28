@@ -118,7 +118,7 @@ public partial class Desk
             HorizontalContentAlignment = HorizontalAlignment.Stretch
         };
         RegisterLayoutItem(index, button);
-        AutomationProperties.SetName(button, $"{item.Title}, {(item.Verified ? "Verified" : item.Status)}");
+        AutomationProperties.SetName(button, $"{item.Title}, {DisplayStatus(item)}");
         button.Click += (_, _) =>
         {
             bool focused = button.IsKeyboardFocusWithin;
@@ -155,7 +155,7 @@ public partial class Desk
         Grid.SetColumn(name, 1); grid.Children.Add(name);
         if (showStatus)
         {
-            var status = Text(m.Verified ? "Verified" : m.Status, 12, true);
+            var status = Text(DisplayStatus(m), 12, true);
             status.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(status, 2); grid.Children.Add(status);
         }
@@ -177,7 +177,7 @@ public partial class Desk
             var m = snapshot.Milestones[selected];
             if (showTitle) {
             panel.Children.Add(Text(m.Title, 17, false, true));
-            panel.Children.Add(Text(m.Verified ? "Verified" : m.Status, 12, true));
+            panel.Children.Add(Text(DisplayStatus(m), 12, true));
             }
             panel.Children.Add(Rule(9, 9));
             panel.Children.Add(Text("Evidence", 12, true, true));
@@ -259,7 +259,7 @@ public partial class Desk
             var body = new StackPanel();
             var label = new StackPanel { Margin = new Thickness(8, 5, 8, 5) };
             label.Children.Add(Text(m.Title, 14, false, true));
-            label.Children.Add(Text(m.Verified ? "Verified" : m.Status, 12, true));
+            label.Children.Add(Text(DisplayStatus(m), 12, true));
             body.Children.Add(Selectable(i, label, 40));
             if (selected == i)
             {
@@ -271,14 +271,14 @@ public partial class Desk
 
     private void RenderBoard()
     {
-        var groups = new[] { "Verified", "In progress", "Planned", "Other" };
+        var groups = new[] { "Recorded complete", "In progress", "Planned", "Other" };
         var lanes = new List<FrameworkElement>();
         foreach (string group in groups)
         {
             var indices = Enumerable.Range(0, snapshot!.Milestones.Length).Where(i =>
             {
                 var m = snapshot.Milestones[i];
-                string state = m.Verified ? "Verified" :
+                string state = m.Verified ? "Recorded complete" :
                     string.Equals(m.Status, "In progress", StringComparison.OrdinalIgnoreCase) ? "In progress" :
                     string.Equals(m.Status, "Planned", StringComparison.OrdinalIgnoreCase) ? "Planned" : "Other";
                 return state == group;

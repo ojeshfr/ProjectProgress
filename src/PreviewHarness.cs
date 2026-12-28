@@ -21,6 +21,7 @@ internal static class PreviewHarness
         string preferences = Path.Combine(output, "preferences-test.json");
         if (!SettingsStore.Save(preferences, ViewSettings.Default)) throw new IOException("Could not initialize QA preferences.");
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
+        CheckRecordedStatus(data, output);
         await CheckLedgerReplacement(data, output);
         await CheckRecovery(output);
         await CheckRetryLifecycle(output);
@@ -217,6 +218,35 @@ internal static class PreviewHarness
         finally { if (!closed) desk.Close(); }
     }
 
+    private static void CheckRecordedStatus(Snapshot data, string output)
+    {
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "status-settings.json"));
+        try
+        {
+            var rows = new[] {
+                new Milestone("A", "Synthetic completion", "Done", "", true),
+                new Milestone("B", "Synthetic verification", "Verified locally", "", true)
+            };
+            desk.SetSnapshot(data with { Milestones = rows });
+            var layouts = (StackPanel)desk.FindName("LayoutChoices");
+            for (int i = 0; i < 5; i++)
+            {
+                ((RadioButton)layouts.Children[i]).IsChecked = true;
+                desk.FinishMotion(); Capture(desk);
+                var names = new List<string>();
+                void Visit(DependencyObject d)
+                {
+                    if (d is Button b) names.Add(System.Windows.Automation.AutomationProperties.GetName(b));
+                    for (int j = 0; j < VisualTreeHelper.GetChildrenCount(d); j++) Visit(VisualTreeHelper.GetChild(d, j));
+                }
+                Visit((DependencyObject)desk.Content);
+                if (!names.Any(n => n.Contains("Synthetic completion") && n.Contains("Done")) ||
+                    !names.Any(n => n.Contains("Synthetic verification") && n.Contains("Verified locally")))
+                    throw new InvalidOperationException($"Recorded status was changed in layout {i + 1}.");
+            }
+        }
+        finally { desk.Close(); }
+    }
     private static async Task CheckLedgerReplacement(Snapshot data, string output)
     {
         string status = Path.Combine(AppContext.BaseDirectory, "status");
@@ -384,7 +414,8 @@ internal static class PreviewHarness
         if (track.Visibility != Visibility.Collapsed || !caption.Text.Contains("overall progress unknown"))
             throw new InvalidOperationException("Partial data was shown as exact progress.");
         desk.SetSnapshot(data);
-        if (track.Visibility != Visibility.Visible || caption.Text != "4 of 10 milestones · verified locally")
+        Save(Capture(desk), Path.Combine(Path.GetDirectoryName(preferences)!, "status-wording.png"));
+        if (track.Visibility != Visibility.Visible || caption.Text != "4 of 10 milestones · recorded complete")
             throw new InvalidOperationException("Complete data did not restore exact progress.");
         desk.Close();
     }
