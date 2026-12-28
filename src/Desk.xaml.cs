@@ -412,9 +412,16 @@ public partial class Desk : Window
         if (Directory.Exists(local)) dialog.InitialDirectory = local;
         else if (Directory.Exists(bundled)) dialog.InitialDirectory = bundled;
         if (dialog.ShowDialog(this) != true) return;
+        await SelectLedger(dialog.FileName);
+    }
+
+    private async Task SelectLedger(string selection)
+    {
+        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ProjectProgress", "status");
+        string bundled = Path.Combine(AppContext.BaseDirectory, "status");
         try
         {
-            string path = DataBridge.LocalPath(dialog.FileName);
+            string path = DataBridge.LocalPath(selection);
             string? parent = Path.GetDirectoryName(path);
             if (!string.Equals(parent, Path.GetFullPath(local), StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(parent, Path.GetFullPath(bundled), StringComparison.OrdinalIgnoreCase))
@@ -422,7 +429,13 @@ public partial class Desk : Window
             ledgerPath = path; lastStamp = null;
             await LoadChecks(); UpdateTimer();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { ChecksText.Text = ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            checksRequest++;
+            ChecksText.Text = ledgerPath is null
+                ? "Could not select that ledger. Choose a ledger in the app's status folder."
+                : "Could not select that ledger. Previous ledger remains selected.";
+        }
     }
 
 #if QA_RENDER
@@ -435,6 +448,7 @@ public partial class Desk : Window
         return LoadChecks();
     }
     internal Task CheckLedgerStampForQa() => CheckLedgerStamp();
+    internal Task SelectLedgerForQa(string selection) => SelectLedger(selection);
 #endif
 
     private async Task LoadChecks()

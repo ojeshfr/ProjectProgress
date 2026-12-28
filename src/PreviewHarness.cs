@@ -23,6 +23,7 @@ internal static class PreviewHarness
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         CheckRecordedStatus(data, output);
         await CheckLedgerReplacement(data, output);
+        await CheckRejectedLedger(data, output);
         await CheckProjectLedgerSwitch(output);
         await CheckRecovery(output);
         await CheckRetryLifecycle(output);
@@ -278,6 +279,40 @@ internal static class PreviewHarness
             var text = (TextBlock)desk.FindName("ChecksText");
             if (text.Text != "No checks ledger configured.")
                 throw new InvalidOperationException("Previous project's checks remained after switching projects.");
+        }
+        finally { desk.Close(); }
+    }
+    private static async Task CheckRejectedLedger(Snapshot data, string output)
+    {
+        string selected = Path.Combine(AppContext.BaseDirectory, "status", "ledger-race.tsv");
+        string rejected = Path.Combine(output, "outside.tsv");
+        File.WriteAllText(rejected, "fixture");
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "ledger-reject-settings.json"));
+        ((Border)desk.FindName("ChecksPanel")).Visibility = Visibility.Visible;
+        try
+        {
+            desk.SetSnapshot(data);
+            await desk.LoadChecksForQa(selected, DataBridge.ChecksAsync);
+            await desk.SelectLedgerForQa(rejected);
+            Save(Capture(desk), Path.Combine(output, "ledger-rejection.png"));
+            string text = ((TextBlock)desk.FindName("ChecksText")).Text;
+            if (!text.Contains("Previous ledger remains selected"))
+                throw new InvalidOperationException("Rejected ledger did not disclose previous selection.");
+            await desk.CheckLedgerStampForQa();
+            if (!((TextBlock)desk.FindName("ChecksText")).Text.Contains("Previous ledger remains selected"))
+                throw new InvalidOperationException("Unchanged old ledger cleared rejection notice.");
+            var gate = new TaskCompletionSource();
+            var started = new TaskCompletionSource();
+            var pending = desk.LoadChecksForQa(selected, async path =>
+            {
+                var result = await DataBridge.ChecksAsync(path);
+                started.SetResult(); await gate.Task; return result;
+            });
+            await started.Task;
+            await desk.SelectLedgerForQa(rejected);
+            gate.SetResult(); await pending;
+            if (!((TextBlock)desk.FindName("ChecksText")).Text.Contains("Previous ledger remains selected"))
+                throw new InvalidOperationException("A stale ledger read hid the rejection notice.");
         }
         finally { desk.Close(); }
     }
