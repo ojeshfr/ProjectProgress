@@ -302,13 +302,33 @@ public partial class Desk : Window
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { ChecksText.Text = ex.Message; }
     }
 
+#if QA_RENDER
+    private Func<string, Task<ChecksResult>>? checksReaderForQa;
+    internal Task LoadChecksForQa(string path, Func<string, Task<ChecksResult>> reader)
+    {
+        ledgerPath = path;
+        lastStamp = null;
+        checksReaderForQa = reader;
+        return LoadChecks();
+    }
+    internal Task CheckLedgerStampForQa() => CheckLedgerStamp();
+#endif
+
     private async Task LoadChecks()
     {
-        if (ledgerPath is null) return;
+        string? path = ledgerPath;
+        if (path is null) return;
         int request = ++checksRequest;
         try
         {
-            var result = await DataBridge.ChecksAsync(ledgerPath);
+            // The helper can read an older ledger before a replacement occurs. Record
+            // the pre-read stamp so the next poll cannot mistake that result for the new file.
+            long readStamp = File.GetLastWriteTimeUtc(path).Ticks;
+#if QA_RENDER
+            var result = await (checksReaderForQa ?? DataBridge.ChecksAsync)(path);
+#else
+            var result = await DataBridge.ChecksAsync(path);
+#endif
             if (request != checksRequest) return;
             ChecksText.Text = $"{result.Verified_Count} verified · {result.Planned_Count} planned" +
                 (string.IsNullOrWhiteSpace(result.Updated_At) ? "" : $"\nUpdated {result.Updated_At}");
@@ -318,7 +338,7 @@ public partial class Desk : Window
                         status.ValueKind == JsonValueKind.String && string.Equals(status.GetString(), "verified", StringComparison.OrdinalIgnoreCase) &&
                         check.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
                         ChecksText.Text += "\n" + title.GetString();
-            lastStamp = File.GetLastWriteTimeUtc(ledgerPath).Ticks;
+            lastStamp = readStamp;
             ClearLedger.Visibility = Visibility.Visible;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
@@ -327,7 +347,13 @@ public partial class Desk : Window
 
     private async Task CheckStamp()
     {
-        if (ledgerPath is null || !IsVisible || WindowState == WindowState.Minimized) return;
+        if (!IsVisible || WindowState == WindowState.Minimized) return;
+        await CheckLedgerStamp();
+    }
+
+    private async Task CheckLedgerStamp()
+    {
+        if (ledgerPath is null) return;
         try
         {
             long stamp = File.GetLastWriteTimeUtc(ledgerPath).Ticks;

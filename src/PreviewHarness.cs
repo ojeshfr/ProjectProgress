@@ -21,6 +21,7 @@ internal static class PreviewHarness
         string preferences = Path.Combine(output, "preferences-test.json");
         if (!SettingsStore.Save(preferences, ViewSettings.Default)) throw new IOException("Could not initialize QA preferences.");
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
+        await CheckLedgerReplacement(data, output);
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3); Capture(desk);
         var reordered = data with { Milestones = data.Milestones.Reverse().ToArray() };
@@ -115,6 +116,55 @@ internal static class PreviewHarness
             $"QA forced motion for evidence. Last saved={saved.Theme}/{saved.Layout}.");
         MotionPolicy.TestEnabled = null; desk.Close();
     }
+    private static async Task CheckLedgerReplacement(Snapshot data, string output)
+    {
+        string status = Path.Combine(AppContext.BaseDirectory, "status");
+        Directory.CreateDirectory(status);
+        string ledger = Path.Combine(status, "ledger-race.tsv");
+        string replacement = Path.Combine(status, "ledger-race-new.tsv");
+        static string Ledger(string title, string date) =>
+            $"PROJECTPROGRESS-CHECKS\t1\t{date}\n" +
+            $"demo.a\tM0\t{title}\tverified\treports/check.txt\t{date}\n";
+        var oldStamp = new DateTime(2026, 1, 2, 10, 0, 0, DateTimeKind.Utc);
+        var newStamp = oldStamp.AddMinutes(1);
+        File.WriteAllText(ledger, Ledger("Synthetic original check", "2026-01-02T10:00:00Z"));
+        File.SetLastWriteTimeUtc(ledger, oldStamp);
+        File.WriteAllText(replacement, Ledger("Synthetic replacement check", "2026-01-02T10:01:00Z"));
+        File.SetLastWriteTimeUtc(replacement, newStamp);
+        if (File.GetLastWriteTimeUtc(ledger) == File.GetLastWriteTimeUtc(replacement))
+            throw new InvalidOperationException("Ledger QA stamps are not distinct.");
+
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "preferences-race.json"));
+        desk.SetSnapshot(data with { Milestones = data.Milestones.Take(2).ToArray() });
+        ((Border)desk.FindName("ChecksPanel")).Visibility = Visibility.Visible;
+        int reads = 0;
+        try
+        {
+            // Read with the real helper, then replace before returning its old result.
+            // This makes the asynchronous read/replacement race deterministic.
+            await desk.LoadChecksForQa(ledger, async path =>
+            {
+                var result = await DataBridge.ChecksAsync(path);
+                if (++reads == 1) File.Move(replacement, ledger, overwrite: true);
+                return result;
+            });
+            var text = (TextBlock)desk.FindName("ChecksText");
+            if (!text.Text.Contains("Synthetic original check"))
+                throw new InvalidOperationException("Ledger QA did not read the original record.");
+            if (File.GetLastWriteTimeUtc(ledger) != newStamp)
+                throw new InvalidOperationException("Ledger QA did not install the replacement.");
+            await desk.CheckLedgerStampForQa();
+            Save(Capture(desk), Path.Combine(output, "checks-ledger-race.png"));
+            File.WriteAllText(Path.Combine(output, "checks-ledger-race.txt"), $"Reads={reads}; {text.Text}");
+            if (reads != 2 || !text.Text.Contains("Synthetic replacement check") ||
+                text.Text.Contains("Synthetic original check"))
+                throw new InvalidOperationException("Changed ledger was incorrectly marked as read; the next poll skipped the replacement.");
+            await desk.CheckLedgerStampForQa();
+            if (reads != 2) throw new InvalidOperationException("Unchanged ledger triggered an unnecessary read.");
+        }
+        finally { desk.Close(); }
+    }
+
     private static void CheckPartialData(Snapshot data, string preferences)
     {
         if (data.Truncated) throw new InvalidOperationException("The demo was reported as partial.");
