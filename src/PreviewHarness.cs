@@ -22,6 +22,8 @@ internal static class PreviewHarness
         if (!SettingsStore.Save(preferences, ViewSettings.Default)) throw new IOException("Could not initialize QA preferences.");
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         await CheckLedgerReplacement(data, output);
+        await CheckRecovery(output);
+        await CheckRetryLifecycle(output);
         await CheckProjectPolling(output);
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3); Capture(desk);
@@ -117,6 +119,104 @@ internal static class PreviewHarness
             $"QA forced motion for evidence. Last saved={saved.Theme}/{saved.Layout}.");
         MotionPolicy.TestEnabled = null; desk.Close();
     }
+    private static async Task CheckRecovery(string output)
+    {
+        string root = Path.Combine(output, "recovery-fixture");
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, "PROGRESS.md"), "- [x] Sample\n");
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "recovery-settings.json"));
+        int reads = 0;
+        DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        desk.retryClockForQa = () => now;
+        async Task<Snapshot> Reader(string path)
+        {
+            reads++;
+            if (reads <= 2) throw new IOException("synthetic transient failure");
+            return await DataBridge.SnapshotAsync(path);
+        }
+        try
+        {
+            await desk.OpenProjectForQa(root, Reader);
+            Save(Capture(desk), Path.Combine(output, "recovery-before.png"));
+            await desk.CheckProjectStampForQa();
+            if (reads != 1) throw new InvalidOperationException("Retry ignored first backoff.");
+            now = now.AddSeconds(5);
+            await desk.CheckProjectStampForQa();
+            if (reads != 2) throw new InvalidOperationException("First retry missing.");
+            now = now.AddSeconds(5);
+            await desk.CheckProjectStampForQa();
+            if (reads != 2) throw new InvalidOperationException("Retry ignored second backoff.");
+            now = now.AddSeconds(5);
+            await desk.CheckProjectStampForQa();
+            if (reads != 3) throw new InvalidOperationException("Recovery missing.");
+            Save(Capture(desk), Path.Combine(output, "recovery-after.png"));
+        }
+        finally { desk.Close(); }
+    }
+    private static async Task CheckRetryLifecycle(string output)
+    {
+        void Require(bool ok, string message) { if (!ok) throw new InvalidOperationException(message); }
+        string root = Path.Combine(output, "retry-lifecycle"), other = Path.Combine(output, "retry-other");
+        Directory.CreateDirectory(root); Directory.CreateDirectory(other);
+        string notes = Path.Combine(root, "PROGRESS.md");
+        File.WriteAllText(notes, "- [ ] Original\n"); File.WriteAllText(Path.Combine(other, "PROGRESS.md"), "- [x] Other\n");
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "retry-lifecycle-settings.json"));
+        DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        desk.retryClockForQa = () => now;
+        int reads = 0; bool fail = true;
+        TaskCompletionSource? gate = null, started = null;
+        async Task<Snapshot> Reader(string path)
+        {
+            reads++;
+            var captured = await DataBridge.SnapshotAsync(path);
+            bool shouldFail = fail && path == root;
+            var held = gate;
+            if (held != null) { started!.SetResult(); await held.Task; }
+            if (shouldFail) throw new IOException("synthetic failure");
+            return captured;
+        }
+        bool closed = false;
+        try
+        {
+            await desk.OpenProjectForQa(root, Reader);
+            now = now.AddMinutes(5);
+            await desk.PollProjectForQa(); Require(reads == 1, "Hidden retry polled.");
+            desk.WindowStartupLocation = WindowStartupLocation.Manual; desk.Left = desk.Top = -32000;
+            desk.ShowActivated = desk.ShowInTaskbar = false; desk.Show();
+            await desk.PollProjectForQa(); Require(reads == 2, "Visible retry missing.");
+            desk.WindowState = WindowState.Minimized; now = now.AddMinutes(5);
+            await desk.PollProjectForQa(); Require(reads == 2, "Minimized retry polled.");
+            desk.WindowState = WindowState.Normal;
+            await desk.PollProjectForQa(); Require(reads == 3, "Restored retry missing.");
+            // Failures 3-5 produce delays 20, 40, and capped 60 seconds.
+            foreach (int seconds in new[]{20,40,60,60})
+            {
+                now = now.AddSeconds(seconds-1); await desk.PollProjectForQa();
+                int before = reads; await desk.PollProjectForQa(); Require(reads == before, "Backoff polled early.");
+                now = now.AddSeconds(1); await desk.PollProjectForQa(); Require(reads == before+1, "Backoff deadline missed.");
+            }
+            // A changed note bypasses the delay.
+            File.AppendAllText(notes, "- [ ] Changed\n"); int prior = reads;
+            await desk.PollProjectForQa(); Require(reads == prior+1, "Changed notes did not reset retry.");
+            // Manual refresh supersedes an in-flight automatic read, whose late failure must not replace success.
+            now = now.AddSeconds(5); gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            var pending = desk.PollProjectForQa(); await started.Task;
+            await desk.PollProjectForQa(); Require(reads == prior+2, "Overlapping automatic retry.");
+            var held = gate; gate = null; fail = false;
+            await desk.ManualProjectForQa(); held.SetResult(); await pending;
+            Require(((TextBlock)desk.FindName("ProgressCaption")).Text.StartsWith("0 of 2"), "Stale failure replaced manual refresh.");
+            // A late successful result cannot replace a newly selected project.
+            File.AppendAllText(notes, "- [ ] Another\n"); gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            pending = desk.CheckProjectStampForQa(); await started.Task; held = gate; gate = null;
+            await desk.OpenProjectForQa(other, Reader); held.SetResult(); await pending;
+            Require(((TextBlock)desk.FindName("ProgressCaption")).Text.StartsWith("1 of 1"), "Stale success replaced switched project.");
+            desk.Close(); closed = true;
+            now = now.AddMinutes(5); int atClose = reads;
+            await desk.PollProjectForQa(); Require(reads == atClose && !desk.ProjectPollingForQa, "Closed window polled.");
+        }
+        finally { if (!closed) desk.Close(); }
+    }
+
     private static async Task CheckLedgerReplacement(Snapshot data, string output)
     {
         string status = Path.Combine(AppContext.BaseDirectory, "status");

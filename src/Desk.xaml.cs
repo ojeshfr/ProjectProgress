@@ -20,6 +20,16 @@ public partial class Desk : Window
     // The note metadata seen before the latest read, so a change during that read is read again.
     private string? projectStamp;
     private bool projectReading;
+    private int projectFailures;
+    private DateTime retryAfter = DateTime.MinValue;
+#if QA_RENDER
+    internal Func<DateTime>? retryClockForQa;
+#endif
+    private DateTime RetryNow =>
+#if QA_RENDER
+        retryClockForQa?.Invoke() ??
+#endif
+        DateTime.UtcNow;
     private Snapshot? snapshot;
     private string? projectPath, ledgerPath;
     private long? lastStamp;
@@ -36,10 +46,7 @@ public partial class Desk : Window
         Themes.Apply(settings.Theme);
         InitializeComponent();
         timer.Tick += async (_, _) => await CheckStamp();
-        projectTimer.Tick += async (_, _) =>
-        {
-            if (IsVisible && WindowState != WindowState.Minimized) await CheckProjectStamp();
-        };
+        projectTimer.Tick += async (_, _) => await PollProjectIfVisible();
         IsVisibleChanged +=(_, _) => { UpdateTimer(); if (!IsVisible) { StopThemeMotion(); StopLayoutMotion(); } };
         StateChanged += (_, _) => { UpdateTimer(); if (WindowState == WindowState.Minimized) { StopThemeMotion(); StopLayoutMotion(); } };
         Closed += (_, _) => { timer.Stop(); projectTimer.Stop();DetachMotion(); projectRequest++; checksRequest++; };
@@ -261,6 +268,7 @@ public partial class Desk : Window
             var data = await DataBridge.SnapshotAsync(path);
 #endif
             if (request != projectRequest) return;
+            projectFailures = 0; retryAfter = DateTime.MinValue;
             if (!background) SetSnapshot(data);
             else if (!SameSnapshot(snapshot, data)) UpdateSnapshot(data);
         }
@@ -268,6 +276,8 @@ public partial class Desk : Window
         {
             if (request == projectRequest)
             {
+                projectFailures = Math.Min(projectFailures + 1, 5);
+                retryAfter = RetryNow.AddSeconds(Math.Min(5 * (1 << (projectFailures - 1)), 60));
                 snapshot = null;
                 ShowUnknown("Progress is unknown", DataBridge.SnapshotFailureMessage(ex));
             }
@@ -291,11 +301,22 @@ public partial class Desk : Window
         if (focused) Dispatcher.BeginInvoke(new Action(() => selectedButton?.Focus()));
     }
 
+    private async Task PollProjectIfVisible()
+    {
+        if (IsVisible && WindowState != WindowState.Minimized) await CheckProjectStamp();
+    }
+
     private async Task CheckProjectStamp()
     {
         // Skipping while a read runs coalesces changes and never discards that read's result.
         if (projectPath is null || projectReading) return;
-        if (ProjectFingerprint(projectPath) != projectStamp) await LoadProject(background: true);
+        string stamp = ProjectFingerprint(projectPath);
+        if (stamp != projectStamp)
+        {
+            projectFailures = 0; retryAfter = DateTime.MinValue;
+            await LoadProject(background: true);
+        }
+        else if (projectFailures > 0 && RetryNow >= retryAfter) await LoadProject(background: true);
     }
 
     // Metadata only, for every file the helper may choose. Links are noted, never followed.
@@ -330,6 +351,7 @@ public partial class Desk : Window
     private async Task OpenProject(string folder)
     {
         projectPath = DataBridge.LocalPath(folder);
+        projectFailures = 0; retryAfter = DateTime.MinValue;
         selected = -1; snapshot = null;
         ProjectTitle.Text = ProjectChip.Text = new DirectoryInfo(projectPath).Name;
         Notice.Visibility = Visibility.Collapsed;
@@ -345,6 +367,12 @@ public partial class Desk : Window
         return OpenProject(folder);
     }
     internal Task CheckProjectStampForQa() => CheckProjectStamp();
+    internal Task PollProjectForQa() => PollProjectIfVisible();
+    internal Task ManualProjectForQa()
+    {
+        projectFailures = 0; retryAfter = DateTime.MinValue;
+        return LoadProject();
+    }
     internal bool ProjectPollingForQa => projectTimer.IsEnabled;
 #endif
 
@@ -359,6 +387,7 @@ public partial class Desk : Window
     private async void RefreshProject(object sender, RoutedEventArgs e)
     {
         if (projectPath is null) { ChooseProject(sender, e); return; }
+        projectFailures = 0; retryAfter = DateTime.MinValue;
         await LoadProject();
         if (ledgerPath is not null) await LoadChecks();
     }
