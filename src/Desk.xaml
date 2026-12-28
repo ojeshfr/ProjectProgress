@@ -36,6 +36,7 @@
             <StackPanel>
               <TextBlock x:Name="ProjectTitle" Text="Local project" FontSize="25" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
               <TextBlock x:Name="ProgressCaption" Text="Progress unknown" FontSize="13" Foreground="{DynamicResource SecondaryBrush}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+              <TextBlock x:Name="ProgressSource" Visibility="Collapsed" FontSize="12" Foreground="{DynamicResource SecondaryBrush}" Margin="0,5,0,0" TextWrapping="Wrap"/>
             </StackPanel>
             <Grid x:Name="Track" Grid.Column="1" Width="206" Height="8" VerticalAlignment="Center" Margin="16,0,0,0" AutomationProperties.Name="Milestone progress"/>
           </Grid>

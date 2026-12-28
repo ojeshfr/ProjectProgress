@@ -29,7 +29,16 @@ internal static class PreviewHarness
         await CheckRetryLifecycle(output);
         await CheckProjectPolling(output);
         var desk = new Desk(ViewSettings.Default, preferences);
-        desk.SetSnapshot(data); desk.SelectRow(3); Capture(desk);
+        desk.SetSnapshot(data); desk.SelectRow(3);
+        Save(Capture(desk), Path.Combine(output, "provenance.png"));
+        if (desk.FindName("ProgressSource") is not TextBlock source || source.Text != data.Source || source.Visibility != Visibility.Visible)
+            throw new InvalidOperationException("Successful snapshot provenance is not visible.");
+        desk.SetSnapshot(data with { Source = "Synthetic updated source" });
+        if (source.Text != "Synthetic updated source") throw new InvalidOperationException("Updated provenance was not refreshed.");
+        desk.SetSnapshot(data with { Milestones = Array.Empty<Milestone>(), Source = "Synthetic empty state" });
+        if (source.Visibility != Visibility.Collapsed || source.Text != "") throw new InvalidOperationException("Old provenance remained in an empty state.");
+        desk.SetSnapshot(data); desk.SelectRow(3);
+        Capture(desk);
         var reordered = data with { Milestones = data.Milestones.Reverse().ToArray() };
         desk.SetSnapshot(reordered);
         Save(Capture(desk), Path.Combine(output, "selection-reordered.png"));

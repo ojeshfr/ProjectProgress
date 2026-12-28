@@ -75,6 +75,8 @@ public partial class Desk : Window
             return;
         }
         UnknownPanel.Visibility = Notice.Visibility = Visibility.Collapsed;
+        ProgressSource.Text = data.Source ?? "";
+        ProgressSource.Visibility = string.IsNullOrWhiteSpace(data.Source) ? Visibility.Collapsed : Visibility.Visible;
         int verified = data.Milestones.Count(m => m.Verified);
         ProgressCaption.Text = data.Truncated
             ? $"Partial data · {verified} recorded complete among {data.Milestones.Length} milestones read · overall progress unknown"
@@ -89,6 +91,8 @@ public partial class Desk : Window
     {
         selected = -1;
         Rows.Children.Clear();
+        ProgressSource.Text = "";
+        ProgressSource.Visibility = Visibility.Collapsed;
         ProgressCaption.Text = "Progress unknown";
         DrawTrack(0, 0);
         UnknownTitle.Text = title;
@@ -258,6 +262,8 @@ public partial class Desk : Window
             RefreshControl.IsEnabled = false;
             Rows.Children.Clear();
             UnknownPanel.Visibility = Visibility.Collapsed;
+            ProgressSource.Text = "";
+            ProgressSource.Visibility = Visibility.Collapsed;
             ProgressCaption.Text = "Reading local milestones";
             DrawTrack(0, 0);
         }
