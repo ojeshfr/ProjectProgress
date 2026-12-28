@@ -23,6 +23,19 @@ internal static class PreviewHarness
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3); Capture(desk);
+        var reordered = data with { Milestones = data.Milestones.Reverse().ToArray() };
+        desk.SetSnapshot(reordered);
+        Save(Capture(desk), Path.Combine(output, "selection-reordered.png"));
+        if (desk.SelectedMilestone != data.Milestones.Length - 1 - 3)
+            throw new InvalidOperationException("Refresh selected a different milestone after reordering.");
+        desk.SetSnapshot(data);
+        if (desk.SelectedMilestone != 3) throw new InvalidOperationException("Selection did not follow the original milestone.");
+        var duplicate = data.Milestones.ToArray();
+        duplicate[2] = duplicate[3];
+        desk.SetSnapshot(data with { Milestones = duplicate });
+        if (desk.SelectedMilestone != -1) throw new InvalidOperationException("Ambiguous selection was retained.");
+        desk.SetSnapshot(data); desk.SelectRow(3);
+
         var themes = (StackPanel)desk.FindName("ThemeChoices");
         var layouts = (StackPanel)desk.FindName("LayoutChoices");
         MotionPolicy.TestEnabled = false;

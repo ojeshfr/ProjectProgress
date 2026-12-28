@@ -42,6 +42,16 @@ public partial class Desk : Window
     internal void SetSnapshot(Snapshot data)
     {
         if (MotionActive) { StopThemeMotion(); StopLayoutMotion(); }
+        if (snapshot?.Milestones is { } previous && selected >= 0 && selected < previous.Length && data.Milestones is not null)
+        {
+            var chosen = previous[selected];
+            bool useId = !string.IsNullOrWhiteSpace(chosen.Id);
+            bool Match(Milestone m) => useId
+                ? string.Equals(m.Id, chosen.Id, StringComparison.Ordinal)
+                : string.IsNullOrWhiteSpace(m.Id) && string.Equals(m.Title, chosen.Title, StringComparison.Ordinal);
+            var matches = data.Milestones.Select((item, index) => (item, index)).Where(x => Match(x.item)).ToArray();
+            selected = previous.Count(Match) == 1 && matches.Length == 1 ? matches[0].index : -1;
+        }
         snapshot = data;
         ProjectTitle.Text = ProjectChip.Text = string.IsNullOrWhiteSpace(data.Title) ? "Local project" : data.Title;
         if (data.Milestones is null || data.Milestones.Length == 0)
