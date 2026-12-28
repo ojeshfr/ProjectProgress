@@ -22,6 +22,7 @@ internal static class PreviewHarness
         if (!SettingsStore.Save(preferences, ViewSettings.Default)) throw new IOException("Could not initialize QA preferences.");
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         await CheckLedgerReplacement(data, output);
+        await CheckProjectPolling(output);
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3); Capture(desk);
         var reordered = data with { Milestones = data.Milestones.Reverse().ToArray() };
@@ -163,6 +164,112 @@ internal static class PreviewHarness
             if (reads != 2) throw new InvalidOperationException("Unchanged ledger triggered an unnecessary read.");
         }
         finally { desk.Close(); }
+    }
+
+    private static async Task CheckProjectPolling(string output)
+    {
+        static void Require(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException("Project polling: " + message);
+        }
+        // A fresh folder per run, holding only synthetic notes.
+        string root = Path.Combine(output, "poll-" + Guid.NewGuid().ToString("N"));
+        string first = Path.Combine(root, "first"), second = Path.Combine(root, "second");
+        Directory.CreateDirectory(Path.Combine(first, "docs"));
+        Directory.CreateDirectory(second);
+        string notes = Path.Combine(first, "docs", "PROGRESS.md");
+        File.WriteAllText(notes, "- [ ] Alpha\n- [ ] Beta\n");
+        File.WriteAllText(Path.Combine(second, "PROGRESS.md"), "- [x] Other project\n");
+
+        var desk = new Desk(ViewSettings.Default, Path.Combine(root, "preferences.json"));
+        var caption = (TextBlock)desk.FindName("ProgressCaption");
+        var rows = (StackPanel)desk.FindName("Rows");
+        int reads = 0;
+        // A gate holds a result back; "loaded" confirms the helper has already read the old file.
+        TaskCompletionSource? gate = null;
+        var loaded = new TaskCompletionSource();
+        async Task<Snapshot> Reader(string path)
+        {
+            reads++;
+            var held = gate;
+            var result = await DataBridge.SnapshotAsync(path);
+            if (held is not null) { loaded.SetResult(); await held.Task; }
+            return result;
+        }
+        try
+        {
+            await desk.OpenProjectForQa(first, Reader);
+            desk.SelectRow(1);
+            var row = rows.Children[0];
+            await desk.CheckProjectStampForQa();
+            await desk.CheckProjectStampForQa();
+            Require(reads == 1, "unchanged notes were read again.");
+
+            File.SetLastWriteTimeUtc(notes, File.GetLastWriteTimeUtc(notes).AddMinutes(1));
+            await desk.CheckProjectStampForQa();
+            Require(reads == 2 && ReferenceEquals(row, rows.Children[0]), "identical milestones were redrawn.");
+
+            // Replace the file while its old content is still being returned.
+            gate = new TaskCompletionSource();
+            File.WriteAllText(notes, "- [x] Alpha\n- [ ] Beta\n");
+            var pending = desk.CheckProjectStampForQa();
+            Require(rows.Children.Count > 0 && caption.Text != "Reading local milestones", "a background read cleared the view.");
+            await loaded.Task;
+            string replacement = notes + ".new";
+            File.WriteAllText(replacement, "- [x] Alpha\n- [x] Beta\n- [ ] Gamma\n");
+            File.Move(replacement, notes, overwrite: true);
+            await desk.CheckProjectStampForQa();
+            Require(reads == 3, "overlapping refreshes were not coalesced.");
+            gate.SetResult(); gate = null;
+            await pending;
+            Require(caption.Text.StartsWith("1 of 2"), "the in-flight result was discarded: " + caption.Text);
+            await desk.CheckProjectStampForQa();
+            Require(reads == 4 && caption.Text.StartsWith("2 of 3"), "the replacement was missed: " + caption.Text);
+            Require(desk.SelectedMilestone == 1, "selection was lost.");
+
+            // A late result from the previous project must not reach the new one.
+            gate = new TaskCompletionSource();
+            loaded = new TaskCompletionSource();
+            File.WriteAllText(notes, "- [ ] Stale\n");
+            pending = desk.CheckProjectStampForQa();
+            var held = gate; gate = null;
+            await loaded.Task;
+            await desk.OpenProjectForQa(second, Reader);
+            held.SetResult();
+            await pending;
+            Require(caption.Text.StartsWith("1 of 1"), "a stale project replaced the current one: " + caption.Text);
+
+            // Missing notes, then newly available.
+            File.Delete(Path.Combine(second, "PROGRESS.md"));
+            await desk.CheckProjectStampForQa();
+            Require(caption.Text == "Progress unknown", "removed notes still showed progress.");
+            int before = reads;
+            await desk.CheckProjectStampForQa();
+            Require(reads == before, "missing notes were read repeatedly.");
+            Directory.CreateDirectory(Path.Combine(second, "docs"));
+            File.WriteAllText(Path.Combine(second, "docs", "ROADMAP.md"), "- [ ] New\n");
+            await desk.CheckProjectStampForQa();
+            Require(reads == before + 1 && caption.Text.StartsWith("0 of 1"), "new notes were not found.");
+
+            // Off-screen, so the real visibility and window-state handlers run.
+            Require(!desk.ProjectPollingForQa, "a hidden window was polling.");
+            desk.WindowStartupLocation = WindowStartupLocation.Manual;
+            desk.Left = desk.Top = -32000;
+            desk.ShowActivated = desk.ShowInTaskbar = false;
+            desk.Show();
+            Require(desk.ProjectPollingForQa, "a visible window was not polling.");
+            // Only the timer can pick this up.
+            File.WriteAllText(Path.Combine(second, "docs", "ROADMAP.md"), "- [x] New\n");
+            await Task.Delay(6000);
+            Require(caption.Text.StartsWith("1 of 1"), "the timer did not refresh: " + caption.Text);
+            desk.WindowState = WindowState.Minimized;
+            Require(!desk.ProjectPollingForQa, "a minimized window was polling.");
+            desk.WindowState = WindowState.Normal;
+            Require(desk.ProjectPollingForQa, "polling did not resume.");
+        }
+        finally { desk.Close(); }
+        Require(!desk.ProjectPollingForQa, "a closed window was polling.");
+        File.WriteAllText(Path.Combine(output, "project-polling.txt"), $"PASS: {reads} helper reads.");
     }
 
     private static void CheckPartialData(Snapshot data, string preferences)

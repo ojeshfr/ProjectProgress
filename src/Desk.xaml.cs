@@ -16,6 +16,10 @@ public partial class Desk : Window
 {
     internal const string AgentPrompt = "Inspect this project and create or update docs/PROGRESS.md. List stable milestones with explicit Verified, In progress, or Planned status and cite a real test, log, or accepted review for each Verified item. Do not invent percentages or mark untested work Verified.";
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(20) };
+    private readonly DispatcherTimer projectTimer = new() { Interval = TimeSpan.FromSeconds(2.5) };
+    // The note metadata seen before the latest read, so a change during that read is read again.
+    private string? projectStamp;
+    private bool projectReading;
     private Snapshot? snapshot;
     private string? projectPath, ledgerPath;
     private long? lastStamp;
@@ -32,9 +36,13 @@ public partial class Desk : Window
         Themes.Apply(settings.Theme);
         InitializeComponent();
         timer.Tick += async (_, _) => await CheckStamp();
-        IsVisibleChanged += (_, _) => { UpdateTimer(); if (!IsVisible) { StopThemeMotion(); StopLayoutMotion(); } };
+        projectTimer.Tick += async (_, _) =>
+        {
+            if (IsVisible && WindowState != WindowState.Minimized) await CheckProjectStamp();
+        };
+        IsVisibleChanged +=(_, _) => { UpdateTimer(); if (!IsVisible) { StopThemeMotion(); StopLayoutMotion(); } };
         StateChanged += (_, _) => { UpdateTimer(); if (WindowState == WindowState.Minimized) { StopThemeMotion(); StopLayoutMotion(); } };
-        Closed += (_, _) => { timer.Stop(); DetachMotion(); projectRequest++; checksRequest++; };
+        Closed += (_, _) => { timer.Stop(); projectTimer.Stop();DetachMotion(); projectRequest++; checksRequest++; };
         ShowUnknown("Choose a project", "Select a local folder to read its recorded milestones from docs/PROGRESS.md.");
         InitializeSwitcher();
         AttachMotion();
@@ -228,19 +236,33 @@ public partial class Desk : Window
         return canvas;
     }
 
-    private async Task LoadProject()
+    // A background read keeps the current view until its result arrives.
+    private async Task LoadProject(bool background = false)
     {
-        if (projectPath is null) return;
+        string? path = projectPath;
+        if (path is null) return;
         int request = ++projectRequest;
-        RefreshControl.IsEnabled = false;
-        Rows.Children.Clear();
-        UnknownPanel.Visibility = Visibility.Collapsed;
-        ProgressCaption.Text = "Reading local milestones";
-        DrawTrack(0, 0);
+        projectReading = true;
+        if (!background)
+        {
+            RefreshControl.IsEnabled = false;
+            Rows.Children.Clear();
+            UnknownPanel.Visibility = Visibility.Collapsed;
+            ProgressCaption.Text = "Reading local milestones";
+            DrawTrack(0, 0);
+        }
         try
         {
-            var data = await DataBridge.SnapshotAsync(projectPath);
-            if (request == projectRequest) SetSnapshot(data);
+            string stamp = ProjectFingerprint(path);
+            projectStamp = stamp;
+#if QA_RENDER
+            var data = await (snapshotReaderForQa ?? DataBridge.SnapshotAsync)(path);
+#else
+            var data = await DataBridge.SnapshotAsync(path);
+#endif
+            if (request != projectRequest) return;
+            if (!background) SetSnapshot(data);
+            else if (!SameSnapshot(snapshot, data)) UpdateSnapshot(data);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
         {
@@ -250,21 +272,87 @@ public partial class Desk : Window
                 ShowUnknown("Progress is unknown", DataBridge.SnapshotFailureMessage(ex));
             }
         }
-        finally { if (request == projectRequest) RefreshControl.IsEnabled = true; }
+        finally
+        {
+            if (request == projectRequest) { projectReading = false; RefreshControl.IsEnabled = true; }
+        }
     }
+
+    private static bool SameSnapshot(Snapshot? a, Snapshot b) =>
+        a is not null && a.Title == b.Title && a.Source == b.Source && a.Truncated == b.Truncated &&
+        a.Milestones is not null && b.Milestones is not null && a.Milestones.SequenceEqual(b.Milestones);
+
+    private void UpdateSnapshot(Snapshot data)
+    {
+        bool focused = Rows.IsKeyboardFocusWithin;
+        double? listOffset = Rows.Children.OfType<ScrollViewer>().FirstOrDefault()?.VerticalOffset;
+        SetSnapshot(data);
+        if (listOffset is double offset) Rows.Children.OfType<ScrollViewer>().FirstOrDefault()?.ScrollToVerticalOffset(offset);
+        if (focused) Dispatcher.BeginInvoke(new Action(() => selectedButton?.Focus()));
+    }
+
+    private async Task CheckProjectStamp()
+    {
+        // Skipping while a read runs coalesces changes and never discards that read's result.
+        if (projectPath is null || projectReading) return;
+        if (ProjectFingerprint(projectPath) != projectStamp) await LoadProject(background: true);
+    }
+
+    // Metadata only, for every file the helper may choose. Links are noted, never followed.
+    private static string ProjectFingerprint(string project)
+    {
+        try { DataBridge.LocalPath(project); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "unavailable:" + ex.GetType().Name; }
+        return string.Join("|", new[] { "docs/PROGRESS.md", "PROGRESS.md", "docs/ROADMAP.md", "ROADMAP.md" }
+            .Select(name => NoteStamp(project, name)));
+    }
+
+    private static string NoteStamp(string project, string name)
+    {
+        try
+        {
+            string path = project;
+            FileInfo info = null!;
+            foreach (string part in name.Split('/'))
+            {
+                path = Path.Combine(path, part);
+                info = new FileInfo(path);
+                if ((int)info.Attributes == -1) return "missing";
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0) return "link";
+            }
+            return (info.Attributes & FileAttributes.Directory) != 0
+                ? "folder"
+                : $"{info.Length},{info.LastWriteTimeUtc.Ticks},{info.CreationTimeUtc.Ticks}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "unavailable:" + ex.GetType().Name; }
+    }
+
+    private async Task OpenProject(string folder)
+    {
+        projectPath = DataBridge.LocalPath(folder);
+        selected = -1; snapshot = null;
+        ProjectTitle.Text = ProjectChip.Text = new DirectoryInfo(projectPath).Name;
+        Notice.Visibility = Visibility.Collapsed;
+        UpdateTimer();
+        await LoadProject();
+    }
+
+#if QA_RENDER
+    private Func<string, Task<Snapshot>>? snapshotReaderForQa;
+    internal Task OpenProjectForQa(string folder, Func<string, Task<Snapshot>> reader)
+    {
+        snapshotReaderForQa = reader;
+        return OpenProject(folder);
+    }
+    internal Task CheckProjectStampForQa() => CheckProjectStamp();
+    internal bool ProjectPollingForQa => projectTimer.IsEnabled;
+#endif
 
     private async void ChooseProject(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFolderDialog { Title = "Choose a local project folder", Multiselect = false };
         if (dialog.ShowDialog(this) != true) return;
-        try
-        {
-            projectPath = DataBridge.LocalPath(dialog.FolderName);
-            selected = -1; snapshot = null;
-            ProjectTitle.Text = ProjectChip.Text = new DirectoryInfo(projectPath).Name;
-            Notice.Visibility = Visibility.Collapsed;
-            await LoadProject();
-        }
+        try { await OpenProject(dialog.FolderName); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { ShowNotice(ex.Message); }
     }
 
@@ -371,8 +459,11 @@ public partial class Desk : Window
 
     private void UpdateTimer()
     {
-        if (ledgerPath is not null && IsVisible && WindowState != WindowState.Minimized) timer.Start();
+        bool showing = IsVisible && WindowState != WindowState.Minimized;
+        if (ledgerPath is not null && showing) timer.Start();
         else timer.Stop();
+        if (projectPath is not null && showing) projectTimer.Start();
+        else projectTimer.Stop();
     }
 
     private void WindowSizeChanged(object sender, SizeChangedEventArgs e)
