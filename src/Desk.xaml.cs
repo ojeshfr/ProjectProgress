@@ -353,7 +353,10 @@ public partial class Desk : Window
 
     private async Task OpenProject(string folder)
     {
-        projectPath = DataBridge.LocalPath(folder);
+        string nextProject = DataBridge.LocalPath(folder);
+        if (!string.Equals(projectPath, nextProject, StringComparison.OrdinalIgnoreCase))
+            ResetChecks();
+        projectPath = nextProject;
         projectFailures = 0; retryAfter = DateTime.MinValue;
         selected = -1; snapshot = null;
         ProjectTitle.Text = ProjectChip.Text = new DirectoryInfo(projectPath).Name;
@@ -482,7 +485,9 @@ public partial class Desk : Window
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ChecksText.Text = "Checks unavailable. " + ex.Message; }
     }
 
-    private void ClearChecks(object sender, RoutedEventArgs e)
+    private void ClearChecks(object sender, RoutedEventArgs e) => ResetChecks();
+
+    private void ResetChecks()
     {
         ledgerPath = null; lastStamp = null; checksRequest++;
         ChecksText.Text = "No checks ledger configured.";

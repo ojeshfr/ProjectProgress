@@ -23,6 +23,7 @@ internal static class PreviewHarness
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         CheckRecordedStatus(data, output);
         await CheckLedgerReplacement(data, output);
+        await CheckProjectLedgerSwitch(output);
         await CheckRecovery(output);
         await CheckRetryLifecycle(output);
         await CheckProjectPolling(output);
@@ -244,6 +245,39 @@ internal static class PreviewHarness
                     !names.Any(n => n.Contains("Synthetic verification") && n.Contains("Verified locally")))
                     throw new InvalidOperationException($"Recorded status was changed in layout {i + 1}.");
             }
+        }
+        finally { desk.Close(); }
+    }
+    private static async Task CheckProjectLedgerSwitch(string output)
+    {
+        string first = Path.Combine(output, "switch-a"), second = Path.Combine(output, "switch-b");
+        Directory.CreateDirectory(first); Directory.CreateDirectory(second);
+        File.WriteAllText(Path.Combine(first, "PROGRESS.md"), "- [x] Project A\n");
+        File.WriteAllText(Path.Combine(second, "PROGRESS.md"), "- [ ] Project B\n");
+        string ledger = Path.Combine(AppContext.BaseDirectory, "status", "ledger-race.tsv");
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "switch-settings.json"));
+        ((Border)desk.FindName("ChecksPanel")).Visibility = Visibility.Visible;
+        try
+        {
+            await desk.OpenProjectForQa(first, DataBridge.SnapshotAsync);
+            await desk.LoadChecksForQa(ledger, DataBridge.ChecksAsync);
+            await desk.OpenProjectForQa(first, DataBridge.SnapshotAsync);
+            if (!((TextBlock)desk.FindName("ChecksText")).Text.Contains("Synthetic replacement check"))
+                throw new InvalidOperationException("Reopening the same project cleared checks.");
+            var gate = new TaskCompletionSource();
+            var started = new TaskCompletionSource();
+            var pending = desk.LoadChecksForQa(ledger, async path =>
+            {
+                var result = await DataBridge.ChecksAsync(path);
+                started.SetResult(); await gate.Task; return result;
+            });
+            await started.Task;
+            await desk.OpenProjectForQa(second, DataBridge.SnapshotAsync);
+            gate.SetResult(); await pending;
+            Save(Capture(desk), Path.Combine(output, "checks-project-switch.png"));
+            var text = (TextBlock)desk.FindName("ChecksText");
+            if (text.Text != "No checks ledger configured.")
+                throw new InvalidOperationException("Previous project's checks remained after switching projects.");
         }
         finally { desk.Close(); }
     }
