@@ -454,6 +454,7 @@ public partial class Desk : Window
         return LoadChecks();
     }
     internal Task CheckLedgerStampForQa() => CheckLedgerStamp();
+    internal Task ReloadChecksForQa() => LoadChecks();
     internal Task SelectLedgerForQa(string selection) => SelectLedger(selection);
 #endif
 
@@ -485,7 +486,7 @@ public partial class Desk : Window
             ClearLedger.Visibility = Visibility.Visible;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
-        { if (request == checksRequest) { ChecksText.Text = "Checks unavailable. " + ex.Message; ClearLedger.Visibility = Visibility.Visible; } }
+        { if (request == checksRequest) { lastStamp = null; ChecksText.Text = "Checks unavailable. " + ex.Message; ClearLedger.Visibility = Visibility.Visible; } }
     }
 
     private async Task CheckStamp()

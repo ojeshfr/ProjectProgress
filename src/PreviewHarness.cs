@@ -23,6 +23,8 @@ internal static class PreviewHarness
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         CheckRecordedStatus(data, output);
         await CheckLedgerReplacement(data, output);
+        await CheckLedgerRetry(output);
+        await CheckLedgerRetryTimer(output);
         await CheckRejectedLedger(data, output);
         await CheckProjectLedgerSwitch(output);
         await CheckRecovery(output);
@@ -325,6 +327,67 @@ internal static class PreviewHarness
         }
         finally { desk.Close(); }
     }
+    private static async Task CheckLedgerRetry(string output)
+    {
+        string ledger = Path.Combine(AppContext.BaseDirectory, "status", "ledger-race.tsv");
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "ledger-retry-settings.json"));
+        ((Border)desk.FindName("ChecksPanel")).Visibility = Visibility.Visible;
+        int reads = 0;
+        async Task<ChecksResult> Reader(string path)
+        {
+            reads++;
+            if (reads == 2 || reads == 3) throw new IOException("Synthetic transient failure");
+            return await DataBridge.ChecksAsync(path);
+        }
+        try
+        {
+            await desk.LoadChecksForQa(ledger, Reader);
+            await desk.ReloadChecksForQa();
+            if (!((TextBlock)desk.FindName("ChecksText")).Text.StartsWith("Checks unavailable."))
+                throw new InvalidOperationException("Synthetic read failure was not shown.");
+            Save(Capture(desk), Path.Combine(output, "ledger-retry-unavailable.png"));
+            await desk.CheckLedgerStampForQa();
+            if (reads != 3 || !((TextBlock)desk.FindName("ChecksText")).Text.StartsWith("Checks unavailable."))
+                throw new InvalidOperationException("Unchanged ledger did not retry after transient failure.");
+            await desk.CheckLedgerStampForQa();
+            if (reads != 4 || !((TextBlock)desk.FindName("ChecksText")).Text.Contains("Synthetic replacement check"))
+                throw new InvalidOperationException("Unchanged ledger did not recover after repeated failure.");
+            Save(Capture(desk), Path.Combine(output, "ledger-retry-recovered.png"));
+            await desk.CheckLedgerStampForQa();
+            if (reads != 4) throw new InvalidOperationException("Recovered ledger was read unnecessarily.");
+        }
+        finally { desk.Close(); }
+    }
+
+    private static async Task CheckLedgerRetryTimer(string output)
+    {
+        string ledger = Path.Combine(AppContext.BaseDirectory, "status", "ledger-race.tsv");
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "ledger-timer-settings.json"));
+        int reads = 0;
+        async Task<ChecksResult> Reader(string path)
+        {
+            reads++;
+            if (reads <= 2) throw new IOException("Synthetic transient failure");
+            return await DataBridge.ChecksAsync(path);
+        }
+        try
+        {
+            await desk.LoadChecksForQa(ledger, Reader);
+            desk.WindowStartupLocation = WindowStartupLocation.Manual;
+            desk.Left = desk.Top = -32000; desk.ShowActivated = desk.ShowInTaskbar = false;
+            desk.Show();
+            await Task.Delay(10000);
+            if (reads != 1) throw new InvalidOperationException("Ledger retried before the 20-second interval.");
+            await Task.Delay(12500);
+            if (reads != 2) throw new InvalidOperationException("First timer retry was missing or repeated.");
+            await Task.Delay(20500);
+            if (reads != 3 || !((TextBlock)desk.FindName("ChecksText")).Text.Contains("Synthetic replacement check"))
+                throw new InvalidOperationException("Timer did not recover on the second tick.");
+            File.WriteAllText(Path.Combine(output, "ledger-retry-timer.txt"), $"PASS: {reads} reads over 43 seconds.");
+        }
+        finally { desk.Close(); }
+    }
+
     private static async Task CheckLedgerReplacement(Snapshot data, string output)
     {
         string status = Path.Combine(AppContext.BaseDirectory, "status");
