@@ -63,7 +63,7 @@ The UTF-8 header contains PROJECTPROGRESS-CHECKS, version 1, and an update times
 
     id    milestone-id    title    state    evidence-label    verified-at
 
-Use actual tabs between fields. States are planned, active or verified. Timestamps use UTC format YYYY-MM-DDTHH:MM:SSZ. IDs must be unique. A verified row earns credit only when its evidence label is a permitted relative path and its timestamp is no later than the header timestamp. Otherwise it counts as planned. Evidence labels are never opened. The ledger limit is 64 KiB and 256 rows. The displayed planned count is the total number of rows.
+Use actual tabs between fields. States are planned, active or verified. Timestamps use UTC format YYYY-MM-DDTHH:MM:SSZ. IDs must be unique. A verified row earns credit only when its evidence label is a permitted relative path and its timestamp is no later than the header timestamp. Otherwise it counts as planned. Evidence labels are never opened. The ledger limit is 64 KiB and 256 rows. Checks displays verified progress out of the total, with separate active and planned counts. The scrollable details group checks by milestone and list outstanding work first within each group. Verified checks show the recorded evidence label and UTC verification time as plain text. These counts remain separate from milestone completion.
 
 While a ledger is selected and the window is visible and not minimized, the app checks its modification time every 20 seconds. Refresh also rereads it. Clear ledger stops the check.
 

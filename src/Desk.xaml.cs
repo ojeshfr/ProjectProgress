@@ -433,11 +433,14 @@ public partial class Desk : Window
                 !string.Equals(parent, Path.GetFullPath(bundled), StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Choose a ledger in the app's status folder.");
             ledgerPath = path; lastStamp = null;
+            ClearCheckDetails();
+            ChecksText.Text = "Reading selected ledger.";
             await LoadChecks(); UpdateTimer();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             checksRequest++;
+            ClearCheckDetails();
             ChecksText.Text = ledgerPath is null
                 ? "Could not select that ledger. Choose a ledger in the app's status folder."
                 : "Could not select that ledger. Previous ledger remains selected.";
@@ -456,6 +459,7 @@ public partial class Desk : Window
     internal Task CheckLedgerStampForQa() => CheckLedgerStamp();
     internal Task ReloadChecksForQa() => LoadChecks();
     internal Task SelectLedgerForQa(string selection) => SelectLedger(selection);
+    internal void ClearChecksForQa() => ResetChecks();
 #endif
 
     private async Task LoadChecks()
@@ -474,19 +478,90 @@ public partial class Desk : Window
             var result = await DataBridge.ChecksAsync(path);
 #endif
             if (request != checksRequest) return;
-            ChecksText.Text = $"{result.Verified_Count} verified · {result.Planned_Count} planned" +
-                (string.IsNullOrWhiteSpace(result.Updated_At) ? "" : $"\nUpdated {result.Updated_At}");
-            if (result.Checks.ValueKind == JsonValueKind.Array)
-                foreach (var check in result.Checks.EnumerateArray())
-                    if (check.ValueKind == JsonValueKind.Object && check.TryGetProperty("status", out var status) &&
-                        status.ValueKind == JsonValueKind.String && string.Equals(status.GetString(), "verified", StringComparison.OrdinalIgnoreCase) &&
-                        check.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
-                        ChecksText.Text += "\n" + title.GetString();
+            RenderCheckDetails(result);
             lastStamp = readStamp;
             ClearLedger.Visibility = Visibility.Visible;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
-        { if (request == checksRequest) { lastStamp = null; ChecksText.Text = "Checks unavailable. " + ex.Message; ClearLedger.Visibility = Visibility.Visible; } }
+        { if (request == checksRequest) { lastStamp = null; ClearCheckDetails(); ChecksText.Text = "Checks unavailable. " + ex.Message; ClearLedger.Visibility = Visibility.Visible; } }
+    }
+
+    private sealed record CheckDetail(string Milestone, string Title, string Status, string Evidence, string VerifiedAt);
+
+    private void RenderCheckDetails(ChecksResult result)
+    {
+        static string Field(JsonElement row, string name)
+        {
+            if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty(name, out var value) ||
+                value.ValueKind != JsonValueKind.String)
+                throw new JsonException("Invalid check details.");
+            return value.GetString()!;
+        }
+
+        if (result.Checks.ValueKind != JsonValueKind.Array ||
+            result.Checks.GetArrayLength() is < 1 or > 256)
+            throw new JsonException("Invalid check details.");
+        var details = new List<CheckDetail>();
+        foreach (var check in result.Checks.EnumerateArray())
+        {
+            string milestone = Field(check, "milestone");
+            string title = Field(check, "title");
+            string status = Field(check, "status");
+            if (string.IsNullOrWhiteSpace(milestone) || string.IsNullOrWhiteSpace(title) ||
+                status is not ("active" or "planned" or "verified"))
+                throw new JsonException("Invalid check details.");
+
+            // Only show evidence labels returned as verified by the existing trusted reader.
+            string evidence = status == "verified" ? Field(check, "evidence") : "";
+            string verifiedAt = status == "verified" ? Field(check, "verified_at") : "";
+            if (status == "verified" && (string.IsNullOrWhiteSpace(evidence) || string.IsNullOrWhiteSpace(verifiedAt)))
+                throw new JsonException("Invalid verified check details.");
+            details.Add(new(milestone, title, status, evidence, verifiedAt));
+        }
+        int verified = details.Count(check => check.Status == "verified");
+        int active = details.Count(check => check.Status == "active");
+        int planned = details.Count - verified - active;
+        if (verified != result.Verified_Count || details.Count != result.Planned_Count)
+            throw new JsonException("Inconsistent check counts.");
+
+        // Keep the currently visible rows during a refresh until its current result is validated.
+        var listOffset = ChecksDetailScroll.VerticalOffset;
+        ChecksText.Text = $"{verified} of {result.Planned_Count} checks verified · {active} active · {planned} planned" +
+            (string.IsNullOrWhiteSpace(result.Updated_At) ? "" : $"\nUpdated {result.Updated_At}");
+        ChecksDetails.Children.Clear();
+        foreach (var group in details.GroupBy(row => row.Milestone, StringComparer.Ordinal))
+        {
+            var heading = Text(group.Key, 12, true, true);
+            heading.SetResourceReference(TextBlock.ForegroundProperty, "SecondaryBrush");
+            heading.Margin = new Thickness(0, ChecksDetails.Children.Count == 0 ? 0 : 8, 0, 4);
+            ChecksDetails.Children.Add(heading);
+            // Put outstanding checks ahead of completed checks in each milestone.
+            foreach (var detail in group.OrderBy(row => row.Status == "active" ? 0 : row.Status == "planned" ? 1 : 2))
+            {
+                string label = detail.Status == "verified" ? "Verified" : detail.Status == "active" ? "Active" : "Planned";
+                var row = new StackPanel { Margin = new Thickness(0, 0, 0, 5) };
+                var title = Text($"{label} · {detail.Title}", 13, false, true);
+                title.SetResourceReference(TextBlock.ForegroundProperty, "PrimaryBrush");
+                row.Children.Add(title);
+                if (detail.Status == "verified")
+                {
+                    var proof = Text($"{detail.Evidence} · {detail.VerifiedAt}", 12, true);
+                    proof.SetResourceReference(TextBlock.ForegroundProperty, "SecondaryBrush");
+                    proof.Margin = new Thickness(0, 2, 0, 0);
+                    row.Children.Add(proof);
+                }
+                ChecksDetails.Children.Add(row);
+            }
+        }
+        ChecksDetailScroll.Visibility = Visibility.Visible;
+        ChecksDetailScroll.ScrollToVerticalOffset(listOffset);
+    }
+
+    private void ClearCheckDetails()
+    {
+        ChecksDetails.Children.Clear();
+        ChecksDetailScroll.ScrollToTop();
+        ChecksDetailScroll.Visibility = Visibility.Collapsed;
     }
 
     private async Task CheckStamp()
@@ -503,7 +578,7 @@ public partial class Desk : Window
             long stamp = File.GetLastWriteTimeUtc(ledgerPath).Ticks;
             if (stamp != lastStamp) await LoadChecks();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ChecksText.Text = "Checks unavailable. " + ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ClearCheckDetails(); ChecksText.Text = "Checks unavailable. " + ex.Message; }
     }
 
     private void ClearChecks(object sender, RoutedEventArgs e) => ResetChecks();
@@ -511,6 +586,7 @@ public partial class Desk : Window
     private void ResetChecks()
     {
         ledgerPath = null; lastStamp = null; checksRequest++;
+        ClearCheckDetails();
         ChecksText.Text = "No checks ledger configured.";
         ClearLedger.Visibility = Visibility.Collapsed; UpdateTimer();
     }

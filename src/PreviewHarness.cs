@@ -27,6 +27,7 @@ internal static class PreviewHarness
         await CheckLedgerRetryTimer(output);
         await CheckRejectedLedger(data, output);
         await CheckProjectLedgerSwitch(output);
+        await CheckActionableChecks(data, output);
         await CheckRecovery(output);
         await CheckRetryLifecycle(output);
         await CheckProjectPolling(output);
@@ -274,7 +275,7 @@ internal static class PreviewHarness
             await desk.OpenProjectForQa(first, DataBridge.SnapshotAsync);
             await desk.LoadChecksForQa(ledger, DataBridge.ChecksAsync);
             await desk.OpenProjectForQa(first, DataBridge.SnapshotAsync);
-            if (!((TextBlock)desk.FindName("ChecksText")).Text.Contains("Synthetic replacement check"))
+            if (!CheckDetailText(desk).Contains("Synthetic replacement check"))
                 throw new InvalidOperationException("Reopening the same project cleared checks.");
             var gate = new TaskCompletionSource();
             var started = new TaskCompletionSource();
@@ -288,7 +289,7 @@ internal static class PreviewHarness
             gate.SetResult(); await pending;
             Save(Capture(desk), Path.Combine(output, "checks-project-switch.png"));
             var text = (TextBlock)desk.FindName("ChecksText");
-            if (text.Text != "No checks ledger configured.")
+            if (text.Text != "No checks ledger configured." || !CheckDetailsEmpty(desk))
                 throw new InvalidOperationException("Previous project's checks remained after switching projects.");
         }
         finally { desk.Close(); }
@@ -307,8 +308,8 @@ internal static class PreviewHarness
             await desk.SelectLedgerForQa(rejected);
             Save(Capture(desk), Path.Combine(output, "ledger-rejection.png"));
             string text = ((TextBlock)desk.FindName("ChecksText")).Text;
-            if (!text.Contains("Previous ledger remains selected"))
-                throw new InvalidOperationException("Rejected ledger did not disclose previous selection.");
+            if (!text.Contains("Previous ledger remains selected") || !CheckDetailsEmpty(desk))
+                throw new InvalidOperationException("Rejected ledger did not disclose previous selection or clear details.");
             await desk.CheckLedgerStampForQa();
             if (!((TextBlock)desk.FindName("ChecksText")).Text.Contains("Previous ledger remains selected"))
                 throw new InvalidOperationException("Unchanged old ledger cleared rejection notice.");
@@ -322,8 +323,8 @@ internal static class PreviewHarness
             await started.Task;
             await desk.SelectLedgerForQa(rejected);
             gate.SetResult(); await pending;
-            if (!((TextBlock)desk.FindName("ChecksText")).Text.Contains("Previous ledger remains selected"))
-                throw new InvalidOperationException("A stale ledger read hid the rejection notice.");
+            if (!((TextBlock)desk.FindName("ChecksText")).Text.Contains("Previous ledger remains selected") || !CheckDetailsEmpty(desk))
+                throw new InvalidOperationException("A stale ledger read hid the rejection notice or republished old details.");
         }
         finally { desk.Close(); }
     }
@@ -343,14 +344,14 @@ internal static class PreviewHarness
         {
             await desk.LoadChecksForQa(ledger, Reader);
             await desk.ReloadChecksForQa();
-            if (!((TextBlock)desk.FindName("ChecksText")).Text.StartsWith("Checks unavailable."))
-                throw new InvalidOperationException("Synthetic read failure was not shown.");
+            if (!((TextBlock)desk.FindName("ChecksText")).Text.StartsWith("Checks unavailable.") || !CheckDetailsEmpty(desk))
+                throw new InvalidOperationException("Synthetic read failure was not shown or details were retained.");
             Save(Capture(desk), Path.Combine(output, "ledger-retry-unavailable.png"));
             await desk.CheckLedgerStampForQa();
             if (reads != 3 || !((TextBlock)desk.FindName("ChecksText")).Text.StartsWith("Checks unavailable."))
                 throw new InvalidOperationException("Unchanged ledger did not retry after transient failure.");
             await desk.CheckLedgerStampForQa();
-            if (reads != 4 || !((TextBlock)desk.FindName("ChecksText")).Text.Contains("Synthetic replacement check"))
+            if (reads != 4 || !CheckDetailText(desk).Contains("Synthetic replacement check"))
                 throw new InvalidOperationException("Unchanged ledger did not recover after repeated failure.");
             Save(Capture(desk), Path.Combine(output, "ledger-retry-recovered.png"));
             await desk.CheckLedgerStampForQa();
@@ -381,7 +382,7 @@ internal static class PreviewHarness
             await Task.Delay(12500);
             if (reads != 2) throw new InvalidOperationException("First timer retry was missing or repeated.");
             await Task.Delay(20500);
-            if (reads != 3 || !((TextBlock)desk.FindName("ChecksText")).Text.Contains("Synthetic replacement check"))
+            if (reads != 3 || !CheckDetailText(desk).Contains("Synthetic replacement check"))
                 throw new InvalidOperationException("Timer did not recover on the second tick.");
             File.WriteAllText(Path.Combine(output, "ledger-retry-timer.txt"), $"PASS: {reads} reads over 43 seconds.");
         }
@@ -421,20 +422,128 @@ internal static class PreviewHarness
                 return result;
             });
             var text = (TextBlock)desk.FindName("ChecksText");
-            if (!text.Text.Contains("Synthetic original check"))
+            if (!CheckDetailText(desk).Contains("Synthetic original check"))
                 throw new InvalidOperationException("Ledger QA did not read the original record.");
             if (File.GetLastWriteTimeUtc(ledger) != newStamp)
                 throw new InvalidOperationException("Ledger QA did not install the replacement.");
             await desk.CheckLedgerStampForQa();
             Save(Capture(desk), Path.Combine(output, "checks-ledger-race.png"));
-            File.WriteAllText(Path.Combine(output, "checks-ledger-race.txt"), $"Reads={reads}; {text.Text}");
-            if (reads != 2 || !text.Text.Contains("Synthetic replacement check") ||
-                text.Text.Contains("Synthetic original check"))
+            string details = CheckDetailText(desk);
+            File.WriteAllText(Path.Combine(output, "checks-ledger-race.txt"), $"Reads={reads}; {text.Text}\n{details}");
+            if (reads != 2 || !details.Contains("Synthetic replacement check") ||
+                details.Contains("Synthetic original check"))
                 throw new InvalidOperationException("Changed ledger was incorrectly marked as read; the next poll skipped the replacement.");
             await desk.CheckLedgerStampForQa();
             if (reads != 2) throw new InvalidOperationException("Unchanged ledger triggered an unnecessary read.");
         }
         finally { desk.Close(); }
+    }
+
+    private static string CheckDetailText(Desk desk)
+    {
+        static IEnumerable<string> Read(Panel panel) => panel.Children.OfType<FrameworkElement>().SelectMany(e =>
+            e is TextBlock text ? new[] { text.Text } : e is Panel child ? Read(child) : Enumerable.Empty<string>());
+        return string.Join("\n", Read((StackPanel)desk.FindName("ChecksDetails")));
+    }
+
+    private static bool CheckDetailsEmpty(Desk desk) =>
+        ((StackPanel)desk.FindName("ChecksDetails")).Children.Count == 0 &&
+        ((ScrollViewer)desk.FindName("ChecksDetailScroll")).Visibility == Visibility.Collapsed;
+
+    private static async Task CheckActionableChecks(Snapshot data, string output)
+    {
+        string ledger = Path.Combine(AppContext.BaseDirectory, "status", "actionable-checks.tsv");
+        const string updated = "2026-01-02T12:00:00Z";
+        File.WriteAllText(ledger, $"PROJECTPROGRESS-CHECKS\t1\t{updated}\n" +
+            "sample.win\tM4\tWindows proof\tverified\treports/win.log\t2026-01-02T11:01:00Z\n" +
+            "sample.device\tM4\tReview device\tactive\t\t\n" +
+            "sample.store\tM6\tConfirm storage\tplanned\t\t\n" +
+            "sample.invalid\tM6\tRejected evidence\tverified\t../never-open.log\t2026-01-02T11:02:00Z\n");
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "actionable-settings.json"));
+        ((Border)desk.FindName("ChecksPanel")).Visibility = Visibility.Visible;
+        try
+        {
+            desk.SetSnapshot(data with { Milestones = data.Milestones.Take(1).ToArray() });
+            desk.SelectRow(0);
+            await desk.LoadChecksForQa(ledger, DataBridge.ChecksAsync);
+            var summary = (TextBlock)desk.FindName("ChecksText");
+            string detail = CheckDetailText(desk);
+            if (summary.Text != $"1 of 4 checks verified · 1 active · 2 planned\nUpdated {updated}" ||
+                detail != "M4\nActive · Review device\nVerified · Windows proof\nreports/win.log · 2026-01-02T11:01:00Z\n" +
+                    "M6\nPlanned · Confirm storage\nPlanned · Rejected evidence" ||
+                detail.Contains("never-open") || detail.Contains("2026-01-02T11:02:00Z"))
+                throw new InvalidOperationException("Actionable check detail did not preserve normalized counts, grouping and verified-only evidence.");
+            var scroller = (ScrollViewer)desk.FindName("Scroller");
+            var details = (ScrollViewer)desk.FindName("ChecksDetailScroll");
+            Capture(desk); scroller.ScrollToEnd(); details.ScrollToTop();
+            Save(Capture(desk), Path.Combine(output, "checks-actionable-details.png"));
+            if (details.ActualHeight > details.MaxHeight + 1 || !details.Focusable)
+                throw new InvalidOperationException("Checks detail list is not bounded or keyboard-focusable.");
+            desk.ApplyWidth(500);
+            Capture(desk, 500, 425); scroller.ScrollToEnd(); details.ScrollToTop();
+            Save(Capture(desk, 500, 425), Path.Combine(output, "checks-actionable-compact.png"));
+            if (CheckDetailText(desk) != detail || details.ActualHeight > details.MaxHeight + 1)
+                throw new InvalidOperationException("Compact width lost check details or exceeded the list height.");
+            desk.ApplyWidth(740);
+            var themes = (StackPanel)desk.FindName("ThemeChoices");
+            var layouts = (StackPanel)desk.FindName("LayoutChoices");
+            MotionPolicy.TestEnabled = false;
+            for (int t = 0; t < themes.Children.Count; t++)
+            {
+                ((RadioButton)themes.Children[t]).IsChecked = true;
+                for (int l = 0; l < layouts.Children.Count; l++)
+                {
+                    ((RadioButton)layouts.Children[l]).IsChecked = true;
+                    var heading = (TextBlock)((StackPanel)desk.FindName("ChecksDetails")).Children[0];
+                    if (CheckDetailText(desk) != detail || !Equals(heading.Foreground, desk.FindResource("SecondaryBrush")))
+                        throw new InvalidOperationException("Theme or layout lost check details or their theme foreground.");
+                }
+            }
+            ((RadioButton)themes.Children[0]).IsChecked = true;
+            ((RadioButton)layouts.Children[0]).IsChecked = true;
+            MotionPolicy.TestEnabled = null;
+
+            string many = Path.Combine(AppContext.BaseDirectory, "status", "actionable-many.tsv");
+            File.WriteAllText(many, $"PROJECTPROGRESS-CHECKS\t1\t{updated}\n" +
+                string.Join("\n", Enumerable.Range(1, 24).Select(i =>
+                    $"many.{i}\tM6\tQueued check {i:D2}\t{(i == 1 ? "active" : "planned")}\t\t")) + "\n");
+            await desk.LoadChecksForQa(many, DataBridge.ChecksAsync);
+            Capture(desk); scroller.ScrollToEnd(); details.ScrollToEnd();
+            Save(Capture(desk), Path.Combine(output, "checks-actionable-many-scroll-end.png"));
+            if (summary.Text != $"0 of 24 checks verified · 1 active · 23 planned\nUpdated {updated}" ||
+                details.ActualHeight > details.MaxHeight + 1 || details.ScrollableHeight <= 0 ||
+                Math.Abs(details.VerticalOffset - details.ScrollableHeight) > 1 ||
+                !CheckDetailText(desk).Contains("Planned · Queued check 24"))
+                throw new InvalidOperationException("Long check list did not stay bounded or scroll to its last row.");
+
+            // Keep the rows associated with the current read, and never show them after a failed or malformed result.
+            await desk.LoadChecksForQa(ledger, async path =>
+            {
+                var result = await DataBridge.ChecksAsync(path);
+                return result with { Verified_Count = result.Verified_Count + 1 };
+            });
+            if (!summary.Text.StartsWith("Checks unavailable.") || !CheckDetailsEmpty(desk))
+                throw new InvalidOperationException("Invalid check counts were published or stale details remained.");
+
+            await desk.LoadChecksForQa(ledger, DataBridge.ChecksAsync);
+            if (CheckDetailText(desk) != detail)
+                throw new InvalidOperationException("Valid check details did not recover.");
+            var started = new TaskCompletionSource();
+            var gate = new TaskCompletionSource();
+            var pending = desk.LoadChecksForQa(ledger, async path =>
+            {
+                var result = await DataBridge.ChecksAsync(path);
+                started.SetResult(); await gate.Task; return result;
+            });
+            await started.Task;
+            desk.ClearChecksForQa();
+            gate.SetResult(); await pending;
+            if (summary.Text != "No checks ledger configured." || !CheckDetailsEmpty(desk))
+                throw new InvalidOperationException("Clearing during a pending read republished check details.");
+            File.WriteAllText(Path.Combine(output, "checks-actionable-details.txt"),
+                "PASS: exact active/planned/verified rows, verified-only evidence, milestone grouping, compact bound, 25 theme/layout combinations, 24-row scroll-to-end, failure and pending-clear fences.");
+        }
+        finally { MotionPolicy.TestEnabled = null; desk.Close(); }
     }
 
     private static async Task CheckProjectPolling(string output)
@@ -605,11 +714,11 @@ internal static class PreviewHarness
         }
         File.WriteAllBytes(path, bytes.ToArray());
     }
-    private static RenderTargetBitmap Capture(Desk desk)
+    private static RenderTargetBitmap Capture(Desk desk, int width = 740, int height = 425)
     {
         var root = (FrameworkElement)desk.Content;
-        root.Measure(new Size(740, 425)); root.Arrange(new Rect(0, 0, 740, 425)); root.UpdateLayout();
-        var bitmap = new RenderTargetBitmap(740, 425, 96, 96, PixelFormats.Pbgra32);
+        root.Measure(new Size(width, height)); root.Arrange(new Rect(0, 0, width, height)); root.UpdateLayout();
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(root); bitmap.Freeze(); return bitmap;
     }
 
