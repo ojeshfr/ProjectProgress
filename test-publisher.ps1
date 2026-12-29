@@ -274,12 +274,143 @@ try {
     Assert-Throws {
         & $publisher -ProjectPath $projB -AgentsRoot $agentsRoot -AgentId 'cap-33' -AgentName 'Overflow' -Provider 'p' -Task 't' -State 'queued'
     } '33rd agent file exceeding MaxAgentFiles'
+    # The opt-in must still refuse a full feed with no eligible terminal record.
+    Assert-Throws {
+        & $publisher -ProjectPath $projB -AgentsRoot $agentsRoot -AgentId 'cap-33' -AgentName 'Overflow' -Provider 'p' -Task 't' -State 'queued' -ArchiveCompleted
+    } 'Full feed without eligible records' '*no eligible completed status*'
+    $linkedArchive = Join-Path $feedB '.completed-archive'
+    Assert-True (-not [IO.Directory]::Exists($linkedArchive)) 'An archive was created without an eligible record.'
+    $junctionTarget = Join-Path $tempRoot 'junction-target'
+    [IO.Directory]::CreateDirectory($junctionTarget) | Out-Null
+    New-Item -ItemType Junction -Path $linkedArchive -Target $junctionTarget | Out-Null
+    try {
+        Assert-Throws {
+            & $publisher -ProjectPath $projB -AgentsRoot $agentsRoot -AgentId 'cap-33' -AgentName 'Overflow' -Provider 'p' -Task 't' -State 'queued' -ArchiveCompleted
+        } 'Linked archive' '*reparse points*'
+        Assert-True (@([IO.Directory]::EnumerateFileSystemEntries($junctionTarget)).Count -eq 0) 'The publisher followed the archive junction.'
+    }
+    finally { [IO.Directory]::Delete($linkedArchive) }
+
     for ($i = 1; $i -le 33; $i++) {
         [IO.File]::WriteAllText((Join-Path $feedB ('extra-{0:D2}.txt' -f $i)), 'x')
     }
     Assert-Throws {
         & $publisher -ProjectPath $projB -AgentsRoot $agentsRoot -AgentId 'cap-33' -AgentName 'OverflowDir' -Provider 'p' -Task 't' -State 'queued'
     } '65th directory entry exceeding MaxFilesScanned'
+
+    # 9. Retention moves only an eligible record and preserves the complete file.
+    $retentionProject = Join-Path $tempRoot 'proj-retention'
+    [IO.Directory]::CreateDirectory($retentionProject) | Out-Null
+    $retentionFeed = & $publisher -ProjectPath $retentionProject -AgentsRoot $agentsRoot -InitializeFeed
+    $archiveDir = Join-Path $retentionFeed '.completed-archive'
+    $clock = [DateTime]::UtcNow
+    function Publish-RetentionFixture {
+        param([string]$Id, [string]$State, [int]$MinutesAgo, [switch]$OptIn)
+        $stamp = $clock.AddMinutes(-$MinutesAgo).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+        & $publisher -ProjectPath $retentionProject -AgentsRoot $agentsRoot -AgentId $Id -AgentName $Id -Provider 'coordinator' -Task 'Retention fixture' -State $State -ObservedAt $stamp -ArchiveCompleted:$OptIn
+    }
+
+    $oldest = Publish-RetentionFixture 'oldest' 'complete' 240
+    $failed = Publish-RetentionFixture 'older-failed' 'failed' 120
+    $young = Publish-RetentionFixture 'young' 'complete' 15
+    $running = Publish-RetentionFixture 'running' 'running' 360
+    $waiting = Publish-RetentionFixture 'waiting' 'waiting' 360
+    $bad = Join-Path $retentionFeed 'broken.json'
+    [IO.File]::WriteAllText($bad, '{"state":"complete","observedAt":"2000-01-01T00:00:00Z"}')
+    $unknown = Publish-RetentionFixture 'unknown' 'complete' 360
+    $unknownText = [IO.File]::ReadAllText($unknown).Replace('"complete"', '"unknown"')
+    [IO.File]::WriteAllText($unknown, $unknownText)
+    for ($i = 1; $i -le 25; $i++) {
+        $null = Publish-RetentionFixture ('queued-{0:D2}' -f $i) 'queued' 90
+    }
+    $initialBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($oldest))
+    $initialHash = (Get-FileHash -LiteralPath $oldest -Algorithm SHA256).Hash
+    $protected = @($failed, $young, $running, $waiting, $bad, $unknown)
+    $protectedHashes = @{}
+    foreach ($path in $protected) { $protectedHashes[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+
+    Assert-Throws { Publish-RetentionFixture 'fresh' 'running' 0 } 'Default refusal with an eligible record' '*already has 32 files*'
+    Assert-True (-not [IO.Directory]::Exists($archiveDir)) 'Default publishing created an archive.'
+    $fresh = Publish-RetentionFixture 'fresh' 'running' 0 -OptIn
+    $archives = @([IO.Directory]::EnumerateFileSystemEntries($archiveDir))
+    Assert-True ($archives.Count -eq 1 -and -not [IO.File]::Exists($oldest)) 'Retention did not move exactly the oldest eligible record.'
+    $firstArchive = $archives[0]
+    Assert-True ([IO.Path]::GetFileName($firstArchive) -cmatch '^oldest~[0-9]{8}T[0-9]{6}Z~[0-9a-f]{32}\.json\z') 'Invalid archive filename.'
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($firstArchive)) -ceq $initialBytes) 'Archived payload bytes changed.'
+    Assert-True ((Get-FileHash -LiteralPath $firstArchive -Algorithm SHA256).Hash -ceq $initialHash) 'Archived hash changed.'
+    Assert-True ((Read-JsonFile $fresh).state -ceq 'running') 'New status was not published.'
+    foreach ($path in $protected) {
+        Assert-True ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ceq $protectedHashes[$path]) 'A non-selected record changed.'
+    }
+    Assert-Throws { Publish-RetentionFixture 'OLDEST' 'queued' 241 } 'Stale archived ID without opt-in' '*Rejected older ObservedAt*'
+    $null = & $publisher -ProjectPath $retentionProject -AgentsRoot $agentsRoot -AgentId 'fresh' -Remove
+    Assert-True (-not [IO.File]::Exists($fresh) -and [IO.File]::Exists($firstArchive)) 'Remove touched the archive or kept the live record.'
+    $poisoned = Join-Path $archiveDir 'oldest~bad-name.json'
+    [IO.File]::WriteAllText($poisoned, '{}')
+    Assert-Throws { Publish-RetentionFixture 'oldest' 'complete' 180 } 'Malformed matching archive filename' '*Invalid completed archive history*'
+    [IO.File]::Delete($poisoned)
+
+    $oldest = Publish-RetentionFixture 'oldest' 'complete' 180
+    $secondHash = (Get-FileHash -LiteralPath $oldest -Algorithm SHA256).Hash
+    $fresh = Publish-RetentionFixture 'fresh' 'running' 0 -OptIn
+    $archives = @([IO.Directory]::EnumerateFileSystemEntries($archiveDir))
+    Assert-True ($archives.Count -eq 2 -and -not [IO.File]::Exists($oldest)) 'Rearchiving did not produce a distinct record.'
+    $secondArchive = @($archives | Where-Object { $_ -cne $firstArchive })[0]
+    Assert-True ((Get-FileHash -LiteralPath $firstArchive -Algorithm SHA256).Hash -ceq $initialHash) 'First archived record was overwritten.'
+    Assert-True ((Get-FileHash -LiteralPath $secondArchive -Algorithm SHA256).Hash -ceq $secondHash) 'Second archived record was altered.'
+    Assert-Throws { Publish-RetentionFixture 'oldest' 'running' 200 -OptIn } 'Stale event compared with newest archive' '*Rejected older ObservedAt*'
+
+    # Matching history must agree with the timestamp encoded in its name.
+    $mismatched = Join-Path $archiveDir ('oldest~20000101T000000Z~{0}.json' -f [Guid]::NewGuid().ToString('N'))
+    [IO.File]::Copy($firstArchive, $mismatched)
+    Assert-Throws { Publish-RetentionFixture 'oldest' 'running' 0 } 'Timestamp mismatch in matching history' '*Invalid completed archive history*'
+    [IO.File]::Delete($mismatched)
+
+    $fillers = @()
+    for ($i = 0; $i -lt 254; $i++) {
+        $filler = Join-Path $archiveDir ('filler-{0:D3}.txt' -f $i)
+        [IO.File]::WriteAllText($filler, 'fixture capacity marker')
+        $fillers += $filler
+    }
+    Assert-Throws { Publish-RetentionFixture 'overflow-archive' 'queued' 0 -OptIn } 'Archive at its entry cap' '*archive is full*'
+    Assert-True ([IO.File]::Exists($failed)) 'Refusal at the archive cap moved a record.'
+    foreach ($filler in $fillers) { [IO.File]::Delete($filler) }
+
+    # Two opt-in writers compete for one eligible terminal record at capacity.
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, 2)
+    $pool.Open()
+    $workers = @()
+    $successes = 0
+    $refusals = 0
+    try {
+        foreach ($id in @('retention-race-a', 'retention-race-b')) {
+            $ps = [PowerShell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript({
+                param($pub, $project, $root, $id)
+                & $pub -ProjectPath $project -AgentsRoot $root -AgentId $id -AgentName $id -Provider 'p' -Task 'Retention race' -State 'queued' -ArchiveCompleted
+            }).AddArgument($publisher).AddArgument($retentionProject).AddArgument($agentsRoot).AddArgument($id)
+            $workers += [pscustomobject]@{ Pipe = $ps; Handle = $ps.BeginInvoke() }
+        }
+        foreach ($worker in $workers) {
+            try {
+                $null = $worker.Pipe.EndInvoke($worker.Handle)
+                if ($worker.Pipe.HadErrors) { throw ($worker.Pipe.Streams.Error[0].ToString()) }
+                $successes++
+            }
+            catch {
+                if ($_.Exception.Message -notlike '*no eligible completed status*') { throw }
+                $refusals++
+            }
+        }
+    }
+    finally {
+        foreach ($worker in $workers) { $worker.Pipe.Dispose() }
+        $pool.Dispose()
+    }
+    Assert-True ($successes -eq 1 -and $refusals -eq 1) 'Concurrent publishers did not share one available slot.'
+    Assert-True (@([IO.Directory]::EnumerateFiles($retentionFeed, '*.json')).Count -eq 32) 'Concurrent retention changed the live record cap.'
+    Assert-True (@([IO.Directory]::EnumerateFileSystemEntries($archiveDir)).Count -eq 3 -and -not [IO.File]::Exists($failed)) 'Concurrent retention did not archive the remaining failed record exactly once.'
 
     Write-Output 'PASS: isolated publisher smoke tests passed.'
 }

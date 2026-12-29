@@ -35,13 +35,16 @@ param(
 
     [switch]$Remove,
 
-    [switch]$InitializeFeed
+    [switch]$InitializeFeed,
+
+    [switch]$ArchiveCompleted
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $MaxAgentFiles = 32
+$MaxArchiveEntries = 256
 $MaxFilesScanned = 64
 $MaxFileBytes = 8192
 $MaxPathLength = 1024
@@ -215,9 +218,11 @@ function Try-ParseUtcTimestamp {
 function Get-AgentMutexName {
     param(
         [Parameter(Mandatory = $true)][string]$FeedDir,
-        [Parameter(Mandatory = $true)][string]$Id
+        [string]$Id,
+        [switch]$ProjectLock
     )
-    $key = $FeedDir.ToUpperInvariant() + '|' + $Id.ToLowerInvariant()
+    $key = $FeedDir.ToUpperInvariant()
+    if (-not $ProjectLock) { $key += '|' + $Id.ToLowerInvariant() }
     $utf8 = [Text.UTF8Encoding]::new($false).GetBytes($key)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -227,35 +232,39 @@ function Get-AgentMutexName {
         $sha.Dispose()
     }
     $hex = -join ($hashBytes | ForEach-Object { $_.ToString('x2', [Globalization.CultureInfo]::InvariantCulture) })
+    if ($ProjectLock) { return 'Local\ProjectProgress.AgentFeed.' + $hex }
     return 'Local\ProjectProgress.AgentStatus.' + $hex
 }
 
-function Invoke-WithAgentLock {
+function Invoke-WithFeedLock {
     param(
         [Parameter(Mandatory = $true)][string]$FeedDir,
-        [Parameter(Mandatory = $true)][string]$Id,
+        [string]$Id,
         [Parameter(Mandatory = $true)][scriptblock]$Action
     )
-    $mutexName = Get-AgentMutexName -FeedDir $FeedDir -Id $Id
-    $mutex = [Threading.Mutex]::new($false, $mutexName)
-    $acquired = $false
+    # Every publisher takes the feed lock first, then the existing agent lock.
+    $names = @(Get-AgentMutexName -FeedDir $FeedDir -ProjectLock)
+    if ($Id) { $names += Get-AgentMutexName -FeedDir $FeedDir -Id $Id }
+    $held = [Collections.Generic.List[Threading.Mutex]]::new()
     try {
-        try {
-            $acquired = $mutex.WaitOne($LockTimeoutMs)
-        }
-        catch [Threading.AbandonedMutexException] {
-            $acquired = $true
-        }
-        if (-not $acquired) {
-            throw "Timed out waiting for exclusive lock on agent status '$Id'."
+        foreach ($name in $names) {
+            $mutex = [Threading.Mutex]::new($false, $name)
+            $acquired = $false
+            try {
+                try { $acquired = $mutex.WaitOne($LockTimeoutMs) }
+                catch [Threading.AbandonedMutexException] { $acquired = $true }
+                if (-not $acquired) { throw 'Timed out waiting for an exclusive agent status lock.' }
+                $held.Add($mutex)
+            }
+            finally { if (-not $acquired) { $mutex.Dispose() } }
         }
         & $Action
     }
     finally {
-        if ($acquired) {
-            try { $mutex.ReleaseMutex() } catch { }
+        for ($i = $held.Count - 1; $i -ge 0; $i--) {
+            try { $held[$i].ReleaseMutex() }
+            finally { $held[$i].Dispose() }
         }
-        $mutex.Dispose()
     }
 }
 
@@ -265,6 +274,102 @@ function Test-OwnRegularFile {
     $attrs = $info.Attributes
     if ([int]$attrs -eq -1) { return $false }
     return ($attrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -eq 0
+}
+
+function Read-CompletedStatus {
+    param([string]$Path, [string]$ExpectedId)
+
+    Assert-SafeAgentId -Id $ExpectedId
+    Assert-NoReparsePoints -FullPath $Path
+    if (-not (Test-OwnRegularFile -Path $Path)) { throw 'Expected a regular status file.' }
+
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $size = $stream.Length
+        if ($size -lt 1 -or $size -gt $MaxFileBytes) { throw 'Invalid status file size.' }
+        $bytes = [byte[]]::new([int]$size)
+        $offset = 0
+        while ($offset -lt $bytes.Length) {
+            $read = $stream.Read($bytes, $offset, $bytes.Length - $offset)
+            if ($read -eq 0) { throw 'Status file ended before its declared size.' }
+            $offset += $read
+        }
+    }
+    finally { $stream.Dispose() }
+
+    $raw = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    # The publisher writes a flat JSON object. Validate its keys before ConvertFrom-Json merges duplicates.
+    $jsonString = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*"'
+    $pair = '"(?<key>[A-Za-z]+)"\s*:\s*(?:' + $jsonString + '|1)'
+    $shape = [regex]::Match($raw, '\A\s*\{\s*' + $pair + '(?:\s*,\s*' + $pair + ')*\s*\}\s*\z',
+        [Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromMilliseconds(100))
+    if (-not $shape.Success) { throw 'Expected a flat status object.' }
+    $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($key in $shape.Groups['key'].Captures) {
+        if (-not $keys.Add($key.Value)) { throw 'Duplicate status property.' }
+    }
+    $record = ConvertFrom-JsonPreserveDates -Json $raw
+    if ($record -isnot [pscustomobject]) { throw 'Expected a status object.' }
+
+    $fields = @('schemaVersion', 'projectPath', 'projectHash', 'agentId', 'agentName',
+        'provider', 'model', 'task', 'state', 'stateDetail', 'observedAt', 'source')
+    $fieldCount = 0
+    foreach ($property in $record.PSObject.Properties) {
+        if ($fields -cnotcontains $property.Name) { throw 'Unknown status property.' }
+        $fieldCount++
+    }
+    if ($fieldCount -ne $fields.Count -or
+        ($record.schemaVersion -isnot [int] -and $record.schemaVersion -isnot [long]) -or
+        $record.schemaVersion -ne 1) { throw 'Invalid status schema.' }
+    if ($record.projectPath -isnot [string] -or $record.projectHash -isnot [string] -or
+        $record.agentId -isnot [string] -or
+        -not [string]::Equals($record.projectPath, $canonicalProject, [StringComparison]::OrdinalIgnoreCase) -or
+        $record.projectHash -cne $projectHash -or
+        -not [string]::Equals($record.agentId, $ExpectedId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Status identity does not match the project and filename.'
+    }
+    Assert-SafeAgentId -Id $record.agentId
+    if ($record.state -isnot [string] -or $record.state -cnotin @('complete', 'failed')) { throw 'Status is not complete or failed.' }
+    $limits = @{agentName = 64; provider = 40; model = 64; task = 120; stateDetail = 60; source = 64}
+    foreach ($field in $limits.Keys) {
+        $value = $record.PSObject.Properties[$field].Value
+        if ($value -isnot [string]) { throw 'Invalid status text field.' }
+        [void](Assert-BoundedText -Name $field -Value $value -MaxLength $limits[$field] -AllowEmpty:($field -in @('model', 'stateDetail')))
+    }
+    $timestamp = Get-NormalizedUtcTimestampText -Value $record.observedAt
+    $utc = [DateTime]::MinValue
+    if (-not (Try-ParseUtcTimestamp -Value $timestamp -ParsedUtc ([ref]$utc))) { throw 'Invalid status timestamp.' }
+    return $utc
+}
+
+function Get-ArchiveState {
+    param([string]$ArchiveDir, [string]$Id)
+
+    $attrs = ([IO.FileInfo]::new($ArchiveDir)).Attributes
+    if ([int]$attrs -eq -1) { return @{ Exists = $false; Count = 0; Latest = [DateTime]::MinValue } }
+    Assert-NoReparsePoints -FullPath $ArchiveDir
+    if (($attrs -band [IO.FileAttributes]::Directory) -eq 0) { throw 'The completed status archive must be a directory.' }
+
+    $count = 0
+    $latest = [DateTime]::MinValue
+    $prefix = $Id + '~'
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($ArchiveDir)) {
+        if (++$count -gt $MaxArchiveEntries) { throw 'The completed status archive exceeds its entry limit.' }
+        $name = [IO.Path]::GetFileName($entry)
+        if (-not $name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        try {
+            $suffix = $name.Substring($prefix.Length)
+            if ($suffix -cnotmatch '^([0-9]{8}T[0-9]{6}Z)~[0-9a-f]{32}\.json\z') { throw 'Invalid archive filename.' }
+            $fileTimestamp = $Matches[1]
+            $utc = Read-CompletedStatus -Path $entry -ExpectedId $Id
+            if ($fileTimestamp -cne $utc.ToString("yyyyMMdd'T'HHmmss'Z'", [Globalization.CultureInfo]::InvariantCulture)) {
+                throw 'Archive timestamp does not match the payload.'
+            }
+            if ($utc -gt $latest) { $latest = $utc }
+        }
+        catch { throw "Invalid completed archive history for agent '$Id'." }
+    }
+    return @{ Exists = $true; Count = $count; Latest = $latest }
 }
 
 if ($Remove -and $InitializeFeed) {
@@ -297,8 +402,11 @@ if ([IO.File]::Exists($feedDir)) {
 }
 
 if ($InitializeFeed) {
-    [IO.Directory]::CreateDirectory($feedDir) | Out-Null
-    Assert-NoReparsePoints -FullPath $feedDir
+    Invoke-WithFeedLock -FeedDir $feedDir -Action {
+        Assert-NoReparsePoints -FullPath $feedDir -AllowMissingTail
+        [IO.Directory]::CreateDirectory($feedDir) | Out-Null
+        Assert-NoReparsePoints -FullPath $feedDir
+    }
     Write-Output $feedDir
     return
 }
@@ -307,7 +415,7 @@ Assert-SafeAgentId -Id $AgentId
 $targetPath = Join-Path $feedDir ($AgentId + '.json')
 
 if ($Remove) {
-    Invoke-WithAgentLock -FeedDir $feedDir -Id $AgentId -Action {
+    Invoke-WithFeedLock -FeedDir $feedDir -Id $AgentId -Action {
         Assert-NoReparsePoints -FullPath $feedDir -AllowMissingTail
         $targetAttrs = ([IO.FileInfo]::new($targetPath)).Attributes
         if ([int]$targetAttrs -ne -1) {
@@ -377,10 +485,10 @@ if ($jsonBytes.Length -gt $MaxFileBytes) {
     throw "Serialized JSON exceeds $MaxFileBytes bytes."
 }
 
-# Serialize per-agent writes under a short-timeout local mutex so strictly older events
+# Serialize feed mutations and per-agent writes so strictly older events
 # cannot overwrite newer records; identical-second updates are allowed (last-writer-wins
 # under the lock) so rapid same-second lifecycle transitions succeed.
-Invoke-WithAgentLock -FeedDir $feedDir -Id $AgentId -Action {
+Invoke-WithFeedLock -FeedDir $feedDir -Id $AgentId -Action {
     Assert-NoReparsePoints -FullPath $fullRoot -AllowMissingTail
     Assert-NoReparsePoints -FullPath $feedDir -AllowMissingTail
     if ([IO.File]::Exists($feedDir)) {
@@ -389,6 +497,14 @@ Invoke-WithAgentLock -FeedDir $feedDir -Id $AgentId -Action {
     [IO.Directory]::CreateDirectory($feedDir) | Out-Null
     Assert-NoReparsePoints -FullPath $feedDir
 
+    $archiveDir = Join-Path $feedDir '.completed-archive'
+    $archive = Get-ArchiveState -ArchiveDir $archiveDir -Id $AgentId
+    if ($observedUtc -lt $archive.Latest) {
+        throw "Rejected older ObservedAt '$observedText' for '$AgentId' (completed archive contains a newer status)."
+    }
+    $archiveSource = $null
+    $archiveId = $null
+    $archiveUtc = [DateTime]::MaxValue
     $targetInfo = [IO.FileInfo]::new($targetPath)
     $targetAttrs = $targetInfo.Attributes
     $targetExists = [int]$targetAttrs -ne -1
@@ -433,6 +549,7 @@ Invoke-WithAgentLock -FeedDir $feedDir -Id $AgentId -Action {
     else {
         $scanned = 0
         $jsonCount = 0
+        $statusPaths = [Collections.Generic.List[string]]::new()
         foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($feedDir)) {
             if (++$scanned -gt $MaxFilesScanned) {
                 throw "Agent feed directory exceeds $MaxFilesScanned entries; clean up feed directory first."
@@ -445,10 +562,31 @@ Invoke-WithAgentLock -FeedDir $feedDir -Id $AgentId -Action {
             if ($entryName.StartsWith('.', [StringComparison]::Ordinal) -and $entryName.EndsWith('.tmp', [StringComparison]::OrdinalIgnoreCase)) { continue }
             if ($entryName.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) {
                 $jsonCount++
-                if ($jsonCount -ge $MaxAgentFiles) {
+                if ($ArchiveCompleted) { $statusPaths.Add($entry) }
+                if (-not $ArchiveCompleted -and $jsonCount -ge $MaxAgentFiles) {
                     throw "Agent feed already has $MaxAgentFiles files; remove stale/completed agent files first."
                 }
             }
+        }
+        if ($ArchiveCompleted -and $jsonCount -ge $MaxAgentFiles) {
+            if ($jsonCount -gt $MaxAgentFiles) { throw 'The feed already exceeds the agent file limit.' }
+            if ($archive.Count -ge $MaxArchiveEntries) { throw 'The completed status archive is full.' }
+            if (-not $archive.Exists -and $scanned -ge $MaxFilesScanned) {
+                throw 'There is no room in the feed directory for the completed status archive.'
+            }
+            $cutoff = [DateTime]::UtcNow.AddHours(-1)
+            foreach ($entry in $statusPaths) {
+                $id = [IO.Path]::GetFileNameWithoutExtension($entry)
+                try { $utc = Read-CompletedStatus -Path $entry -ExpectedId $id }
+                catch { continue }
+                if ($utc -lt $cutoff -and ($utc -lt $archiveUtc -or
+                    ($utc -eq $archiveUtc -and [StringComparer]::Ordinal.Compare($entry, $archiveSource) -lt 0))) {
+                    $archiveSource = $entry
+                    $archiveId = $id
+                    $archiveUtc = $utc
+                }
+            }
+            if ($null -eq $archiveSource) { throw 'Agent feed is full and has no eligible completed status to archive.' }
         }
     }
 
@@ -467,6 +605,20 @@ Invoke-WithAgentLock -FeedDir $feedDir -Id $AgentId -Action {
             $replaceSucceeded = $true
         }
         else {
+            if ($null -ne $archiveSource) {
+                Assert-NoReparsePoints -FullPath $archiveDir -AllowMissingTail
+                $date = $archiveUtc.ToString("yyyyMMdd'T'HHmmss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+                $leaf = '{0}~{1}~{2}.json' -f $archiveId, $date, $opId
+                $archivedPath = Join-Path $archiveDir $leaf
+                if ($archivedPath.Length -gt $MaxPathLength) { throw 'Completed archive path is too long.' }
+                [IO.Directory]::CreateDirectory($archiveDir) | Out-Null
+                Assert-NoReparsePoints -FullPath $archiveDir
+                # Recheck the candidate after staging. Move preserves its exact bytes and refuses to overwrite.
+                if ((Read-CompletedStatus -Path $archiveSource -ExpectedId $archiveId) -ne $archiveUtc) {
+                    throw 'Completed status changed before archiving.'
+                }
+                [IO.File]::Move($archiveSource, $archivedPath)
+            }
             [IO.File]::Move($tmpPath, $targetPath)
         }
     }

@@ -281,7 +281,8 @@ internal static class AgentStatusStore
                 }
                 if ((attrs & FileAttributes.Directory) != 0)
                 {
-                    warnings.Add(new AgentFeedWarning(name, "Unexpected subdirectory ignored."));
+                    if (!name.Equals(".completed-archive", StringComparison.OrdinalIgnoreCase))
+                        warnings.Add(new AgentFeedWarning(name, "Unexpected subdirectory ignored."));
                     continue;
                 }
                 if (IsTempFileName(name))

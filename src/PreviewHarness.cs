@@ -1050,6 +1050,21 @@ internal static class PreviewHarness
             await desk.CheckAgentsStampForQa();
             Require(agentsText.Text.Contains("0 agents recorded"), "Empty valid feed wording mismatch: " + agentsText.Text);
 
+            // Archived history is never presented as current data or a malformed feed.
+            string archive = Path.Combine(feedA, ".completed-archive");
+            Directory.CreateDirectory(archive);
+            File.WriteAllText(Path.Combine(archive, "old-worker.json"),
+                MakeJson(projA, hashA, "old-worker", "Archived Worker", "coordinator", "", "Old task", "complete", "2026-12-29T12:29:00Z"));
+            var archivedOnly = AgentStatusStore.ReadFeed(projA, now, agentsRoot);
+            Require(archivedOnly.Kind == AgentFeedKind.EmptyFeed && archivedOnly.Warnings.Length == 0 &&
+                    archivedOnly.Records.Length == 0, "Archive-only feed was not empty and warning-free.");
+            string unexpected = Path.Combine(feedA, "unexpected");
+            Directory.CreateDirectory(unexpected);
+            var unexpectedFeed = AgentStatusStore.ReadFeed(projA, now, agentsRoot);
+            Require(unexpectedFeed.Warnings.Length == 1 && unexpectedFeed.Warnings[0].FileName == "unexpected",
+                "Unrecognized directories should still warn.");
+            Directory.Delete(unexpected);
+
             // Fresh vs stale vs terminal states.
             File.WriteAllText(Path.Combine(feedA, "w-run.json"),
                 MakeJson(projA, hashA, "w-run", "Codex Runner", "openai-codex", "gpt-5.3-codex", "Verify API contract", "running", "2026-12-29T15:29:00Z", "codex-json"));
@@ -1068,6 +1083,7 @@ internal static class PreviewHarness
 
             await desk.CheckAgentsStampForQa();
             Require(agentsDetails.Children.Count == 7, "Expected 7 agent rows.");
+            Require(agentsWarning.Visibility != Visibility.Visible, "Expected archive should not produce a warning.");
             Require(agentsText.Text.Contains("1 running") && agentsText.Text.Contains("1 testing") &&
                     agentsText.Text.Contains("1 waiting") && agentsText.Text.Contains("1 queued") &&
                     agentsText.Text.Contains("1 stale (no current claim)") && agentsText.Text.Contains("1 failed") &&
