@@ -30,6 +30,12 @@ public partial class Desk : Window
         retryClockForQa?.Invoke() ??
 #endif
         DateTime.UtcNow;
+    private enum ReadState { Absent, Reading, Current, Stale, Unavailable }
+    private ReadState milestoneReadState, checkReadState;
+    private (int Verified, int Active, int Planned)? checkCounts;
+#if QA_RENDER
+    internal Action<string>? SummaryWriterForQa;
+#endif
     private Snapshot? snapshot;
     private string? projectPath, ledgerPath;
     private long? lastStamp;
@@ -68,6 +74,7 @@ public partial class Desk : Window
             selected = previous.Count(Match) == 1 && matches.Length == 1 ? matches[0].index : -1;
         }
         snapshot = data;
+        milestoneReadState = ReadState.Current;
         ProjectTitle.Text = ProjectChip.Text = string.IsNullOrWhiteSpace(data.Title) ? "Local project" : data.Title;
         if (data.Milestones is null || data.Milestones.Length == 0)
         {
@@ -93,6 +100,7 @@ public partial class Desk : Window
         Rows.Children.Clear();
         ProgressSource.Text = "";
         ProgressSource.Visibility = Visibility.Collapsed;
+        milestoneReadState = ReadState.Unavailable;
         ProgressCaption.Text = "Progress unknown";
         DrawTrack(0, 0);
         UnknownTitle.Text = title;
@@ -257,6 +265,7 @@ public partial class Desk : Window
         if (path is null) return;
         int request = ++projectRequest;
         projectReading = true;
+        milestoneReadState = ReadState.Reading;
         if (!background)
         {
             RefreshControl.IsEnabled = false;
@@ -280,6 +289,7 @@ public partial class Desk : Window
             projectFailures = 0; retryAfter = DateTime.MinValue;
             if (!background) SetSnapshot(data);
             else if (!SameSnapshot(snapshot, data)) UpdateSnapshot(data);
+            else milestoneReadState = data.Milestones is { Length: > 0 } ? ReadState.Current : ReadState.Unavailable;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
         {
@@ -434,6 +444,7 @@ public partial class Desk : Window
                 throw new IOException("Choose a ledger in the app's status folder.");
             ledgerPath = path; lastStamp = null;
             ClearCheckDetails();
+            checkReadState = ReadState.Reading;
             ChecksText.Text = "Reading selected ledger.";
             await LoadChecks(); UpdateTimer();
         }
@@ -441,6 +452,7 @@ public partial class Desk : Window
         {
             checksRequest++;
             ClearCheckDetails();
+            checkReadState = ledgerPath is null ? ReadState.Unavailable : ReadState.Stale;
             ChecksText.Text = ledgerPath is null
                 ? "Could not select that ledger. Choose a ledger in the app's status folder."
                 : "Could not select that ledger. Previous ledger remains selected.";
@@ -467,6 +479,7 @@ public partial class Desk : Window
         string? path = ledgerPath;
         if (path is null) return;
         int request = ++checksRequest;
+        checkReadState = ReadState.Reading;
         try
         {
             // The helper can read an older ledger before a replacement occurs. Record
@@ -483,7 +496,7 @@ public partial class Desk : Window
             ClearLedger.Visibility = Visibility.Visible;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
-        { if (request == checksRequest) { lastStamp = null; ClearCheckDetails(); ChecksText.Text = "Checks unavailable. " + ex.Message; ClearLedger.Visibility = Visibility.Visible; } }
+        { if (request == checksRequest) { lastStamp = null; ClearCheckDetails(); checkReadState = ReadState.Unavailable; ChecksText.Text = "Checks unavailable. " + ex.Message; ClearLedger.Visibility = Visibility.Visible; } }
     }
 
     private sealed record CheckDetail(string Milestone, string Title, string Status, string Evidence, string VerifiedAt);
@@ -526,6 +539,8 @@ public partial class Desk : Window
 
         // Keep the currently visible rows during a refresh until its current result is validated.
         var listOffset = ChecksDetailScroll.VerticalOffset;
+        checkCounts = (verified, active, planned);
+        checkReadState = ReadState.Current;
         ChecksText.Text = $"{verified} of {result.Planned_Count} checks verified · {active} active · {planned} planned" +
             (string.IsNullOrWhiteSpace(result.Updated_At) ? "" : $"\nUpdated {result.Updated_At}");
         ChecksDetails.Children.Clear();
@@ -578,7 +593,7 @@ public partial class Desk : Window
             long stamp = File.GetLastWriteTimeUtc(ledgerPath).Ticks;
             if (stamp != lastStamp) await LoadChecks();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ClearCheckDetails(); ChecksText.Text = "Checks unavailable. " + ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ClearCheckDetails(); checkReadState = ReadState.Unavailable; ChecksText.Text = "Checks unavailable. " + ex.Message; }
     }
 
     private void ClearChecks(object sender, RoutedEventArgs e) => ResetChecks();
@@ -587,6 +602,7 @@ public partial class Desk : Window
     {
         ledgerPath = null; lastStamp = null; checksRequest++;
         ClearCheckDetails();
+        checkReadState = ReadState.Absent;
         ChecksText.Text = "No checks ledger configured.";
         ClearLedger.Visibility = Visibility.Collapsed; UpdateTimer();
     }
@@ -618,6 +634,48 @@ public partial class Desk : Window
     }
 
     private void ShowNotice(string text) { Notice.Text = text; Notice.Visibility = Visibility.Visible; }
+    private static string FormatProgressSummary(ReadState milestones, int complete, int total, bool partial,
+        ReadState checks, (int Verified, int Active, int Planned)? counts)
+    {
+        string milestoneLine = milestones switch
+        {
+            ReadState.Reading => "Milestones: reading.",
+            ReadState.Current when total > 0 && partial => $"Milestones: {complete} of {total} read recorded complete (partial data; overall progress unknown).",
+            ReadState.Current when total > 0 => $"Milestones: {complete} of {total} recorded complete.",
+            _ => "Milestones: progress unknown."
+        };
+        string? checksLine = checks switch
+        {
+            ReadState.Current when counts is { } c => $"Checks: {c.Verified} of {c.Verified + c.Active + c.Planned} verified, {c.Active} active, {c.Planned} planned.",
+            ReadState.Reading => "Checks: reading selected ledger.",
+            ReadState.Stale => "Checks: replacement rejected. Previous ledger remains selected.",
+            ReadState.Unavailable => "Checks: unavailable.",
+            _ => null
+        };
+        return "Project progress\r\n" + milestoneLine + (checksLine is null ? "" : "\r\n" + checksLine);
+    }
+
+    private void CopySummary(object sender, RoutedEventArgs e)
+    {
+        var items = snapshot?.Milestones;
+        string text = FormatProgressSummary(milestoneReadState, items?.Count(m => m.Verified) ?? 0,
+            items?.Length ?? 0, snapshot?.Truncated == true, checkReadState, checkCounts);
+        try
+        {
+#if QA_RENDER
+            if (SummaryWriterForQa is { } writer) writer(text);
+            else throw new InvalidOperationException("A fake clipboard writer is required in QA.");
+#else
+            Clipboard.SetText(text);
+#endif
+            CopySummaryFeedback.Text = "Summary copied.";
+        }
+        catch (ExternalException)
+        {
+            CopySummaryFeedback.Text = "Clipboard unavailable. Try again.";
+        }
+    }
+
     private void CopyPrompt(object sender, RoutedEventArgs e)
     {
         try { Clipboard.SetText(AgentPrompt); ShowNotice("Agent prompt copied."); }

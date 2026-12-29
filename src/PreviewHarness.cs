@@ -23,6 +23,7 @@ internal static class PreviewHarness
         CheckPartialData(data, Path.Combine(output, "preferences-partial.json"));
         CheckRecordedStatus(data, output);
         await CheckLedgerReplacement(data, output);
+        await CheckCopySummary(data, output);
         await CheckLedgerRetry(output);
         await CheckLedgerRetryTimer(output);
         await CheckRejectedLedger(data, output);
@@ -31,6 +32,7 @@ internal static class PreviewHarness
         await CheckRecovery(output);
         await CheckRetryLifecycle(output);
         await CheckProjectPolling(output);
+        await CheckReadStateRace(output);
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3);
         Save(Capture(desk), Path.Combine(output, "provenance.png"));
@@ -389,6 +391,61 @@ internal static class PreviewHarness
         finally { desk.Close(); }
     }
 
+    private static async Task CheckCopySummary(Snapshot data, string output)
+    {
+        var desk = new Desk(ViewSettings.Default, Path.Combine(output, "copy-settings.json"));
+        var button = (Button)desk.FindName("CopySummaryControl");
+        var feedback = (TextBlock)desk.FindName("CopySummaryFeedback");
+        var texts = new List<string>();
+        void Click() => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        void Assert(bool success, string message)
+        {
+            if (!success) throw new InvalidOperationException(message);
+        }
+
+        try
+        {
+            desk.SummaryWriterForQa = texts.Add;
+            desk.SetSnapshot(data with { Title = "PRIVATE NAME", Source = "PRIVATE PATH" });
+            Assert(texts.Count == 0, "Loading milestones wrote to the clipboard.");
+            Click();
+            Assert(texts.Single() == "Project progress\r\nMilestones: 4 of 10 recorded complete.", "Complete summary differed.");
+            desk.SetSnapshot(data with { Truncated = true });
+            Click();
+            Assert(texts.Last().Contains("overall progress unknown") && !texts.Last().Contains('%'), "Partial summary overstated progress.");
+            desk.SetSnapshot(data with { Milestones = Array.Empty<Milestone>() });
+            Click();
+            Assert(texts.Last().EndsWith("progress unknown."), "Empty summary overstated progress.");
+            desk.SetSnapshot(data);
+            string ledger = Path.Combine(AppContext.BaseDirectory, "status", "ledger-race.tsv");
+            int count = texts.Count;
+            await desk.LoadChecksForQa(ledger, DataBridge.ChecksAsync);
+            await desk.CheckLedgerStampForQa();
+            Assert(texts.Count == count, "Reading checks wrote to the clipboard.");
+            Click();
+            Assert(texts.Last().Contains("Checks: 1 of 1 verified, 0 active, 0 planned.") &&
+                !texts.Last().Contains("Synthetic replacement check"), "Combined summary exposed check text or miscounted.");
+            await desk.SelectLedgerForQa(Path.Combine(output, "missing.tsv"));
+            Click();
+            Assert(texts.Last().Contains("Previous ledger remains selected") && !texts.Last().Contains("checks verified"), "Rejected ledger was presented as current.");
+            await desk.LoadChecksForQa(ledger, _ => throw new IOException("PRIVATE PATH"));
+            Click();
+            Assert(texts.Last().EndsWith("Checks: unavailable."), "Unavailable checks were not marked.");
+            desk.ClearChecksForQa();
+            desk.SummaryWriterForQa = _ => throw new System.Runtime.InteropServices.COMException();
+            Click();
+            Assert(feedback.Text.StartsWith("Clipboard unavailable"), "Clipboard failure was not handled.");
+            desk.SummaryWriterForQa = texts.Add;
+            Click();
+            Assert(feedback.Text == "Summary copied." && !texts.Last().Contains("Checks:"), "Copy did not recover.");
+            Assert(texts.All(t => !t.Contains("PRIVATE")), "Private text leaked.");
+            desk.ApplyWidth(500);
+            Save(Capture(desk, 500, 425), Path.Combine(output, "copy-summary-compact.png"));
+            Assert(button.Focusable && button.ActualWidth >= button.DesiredSize.Width, "Compact copy button is clipped or inaccessible.");
+        }
+        finally { desk.Close(); }
+    }
+
     private static async Task CheckLedgerReplacement(Snapshot data, string output)
     {
         string status = Path.Combine(AppContext.BaseDirectory, "status");
@@ -650,6 +707,223 @@ internal static class PreviewHarness
         finally { desk.Close(); }
         Require(!desk.ProjectPollingForQa, "a closed window was polling.");
         File.WriteAllText(Path.Combine(output, "project-polling.txt"), $"PASS: {reads} helper reads.");
+    }
+
+    private static async Task CheckReadStateRace(string output)
+    {
+        static void Require(bool ok, string message)
+        {
+            if (!ok) throw new InvalidOperationException("Read state race: " + message);
+        }
+        string root = Path.Combine(output, "read-state-race-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        string notes = Path.Combine(root, "PROGRESS.md");
+        File.WriteAllText(notes, "- [x] Alpha\n- [ ] Beta\n");
+
+        string status = Path.Combine(AppContext.BaseDirectory, "status");
+        Directory.CreateDirectory(status);
+        string ledger = Path.Combine(status, "read-state-race.tsv");
+        static string Ledger(string updated, params string[] rows) =>
+            $"PROJECTPROGRESS-CHECKS\t1\t{updated}\n" + string.Join("\n", rows) + "\n";
+        var t0 = new DateTime(2026, 1, 3, 10, 0, 0, DateTimeKind.Utc);
+        File.WriteAllText(ledger, Ledger("2026-01-03T10:00:00Z",
+            "race.a\tM0\tCheck A\tverified\treports/check.txt\t2026-01-03T10:00:00Z"));
+        File.SetLastWriteTimeUtc(ledger, t0);
+
+        var desk = new Desk(ViewSettings.Default, Path.Combine(root, "preferences.json"));
+        var button = (Button)desk.FindName("CopySummaryControl");
+        var rows = (StackPanel)desk.FindName("Rows");
+        var texts = new List<string>();
+        string Copy()
+        {
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            return texts.Last();
+        }
+
+        TaskCompletionSource? projectGate = null, projectStarted = null;
+        bool failProject = false;
+        async Task<Snapshot> ProjectReader(string path)
+        {
+            var held = projectGate;
+            var started = projectStarted;
+            bool shouldFail = failProject;
+            projectGate = null;
+            projectStarted = null;
+            var captured = await DataBridge.SnapshotAsync(path);
+            if (held is not null) { started!.SetResult(); await held.Task; }
+            if (shouldFail) throw new IOException("synthetic milestone failure");
+            return captured;
+        }
+
+        TaskCompletionSource? checksGate = null, checksStarted = null;
+        bool failChecks = false;
+        async Task<ChecksResult> ChecksReader(string path)
+        {
+            var held = checksGate;
+            var started = checksStarted;
+            bool shouldFail = failChecks;
+            checksGate = null;
+            checksStarted = null;
+            var captured = await DataBridge.ChecksAsync(path);
+            if (held is not null) { started!.SetResult(); await held.Task; }
+            if (shouldFail) throw new IOException("synthetic checks failure");
+            return captured;
+        }
+
+        try
+        {
+            desk.SummaryWriterForQa = texts.Add;
+            await desk.OpenProjectForQa(root, ProjectReader);
+            Require(Copy().Contains("Milestones: 1 of 2 recorded complete."), "initial milestone summary mismatch.");
+
+            // Background milestone read with unchanged content: Reading in flight, Current restored on success.
+            File.SetLastWriteTimeUtc(notes, File.GetLastWriteTimeUtc(notes).AddMinutes(1));
+            var gate = new TaskCompletionSource();
+            var started = new TaskCompletionSource();
+            projectGate = gate; projectStarted = started;
+            var pending = desk.CheckProjectStampForQa();
+            await started.Task;
+            string inFlight = Copy();
+            Require(inFlight.Contains("Milestones: reading.") && !inFlight.Contains("recorded complete"),
+                "background milestone read left Current during await: " + inFlight);
+            Require(rows.Children.Count > 0, "background milestone read cleared rows.");
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Milestones: 1 of 2 recorded complete."),
+                "unchanged background milestone success did not restore Current.");
+
+            // Background milestone read with changed content: Reading in flight, updated Current on success.
+            File.WriteAllText(notes, "- [x] Alpha\n- [x] Beta\n- [ ] Gamma\n");
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            projectGate = gate; projectStarted = started;
+            pending = desk.CheckProjectStampForQa();
+            await started.Task;
+            Require(Copy().Contains("Milestones: reading."), "changed milestone read did not report Reading.");
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Milestones: 2 of 3 recorded complete."),
+                "changed background milestone success did not update Current.");
+
+            // Background milestone read that fails: Reading in flight, Unavailable on failure.
+            File.WriteAllText(notes, "- [x] Alpha\n- [ ] Beta\n");
+            failProject = true;
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            projectGate = gate; projectStarted = started;
+            pending = desk.CheckProjectStampForQa();
+            await started.Task;
+            Require(Copy().Contains("Milestones: reading."), "failing milestone read did not report Reading.");
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Milestones: progress unknown."),
+                "failed background milestone read did not report unknown.");
+
+            // Old-generation milestone success ignored.
+            failProject = false;
+            await desk.ManualProjectForQa();
+            Require(Copy().Contains("Milestones: 1 of 2 recorded complete."), "milestone recovery failed.");
+            File.WriteAllText(notes, "- [ ] OnlyOne\n");
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            projectGate = gate; projectStarted = started;
+            pending = desk.CheckProjectStampForQa();
+            await started.Task;
+            Require(Copy().Contains("Milestones: reading."), "old-gen milestone success read did not report Reading.");
+            File.WriteAllText(notes, "- [x] One\n- [x] Two\n");
+            await desk.ManualProjectForQa();
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Milestones: 2 of 2 recorded complete."),
+                "old-gen milestone success replaced newer Current state.");
+
+            // Old-generation milestone failure ignored.
+            File.WriteAllText(notes, "- [ ] FailOld\n");
+            failProject = true;
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            projectGate = gate; projectStarted = started;
+            pending = desk.CheckProjectStampForQa();
+            await started.Task;
+            Require(Copy().Contains("Milestones: reading."), "old-gen milestone failure read did not report Reading.");
+            File.WriteAllText(notes, "- [x] One\n- [x] Two\n");
+            failProject = false;
+            await desk.ManualProjectForQa();
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Milestones: 2 of 2 recorded complete."),
+                "old-gen milestone failure replaced newer Current state.");
+
+            // Checks background refresh with unchanged content: Reading in flight, Current restored on success.
+            await desk.LoadChecksForQa(ledger, ChecksReader);
+            Require(Copy().Contains("Checks: 1 of 1 verified, 0 active, 0 planned."), "initial checks summary mismatch.");
+            var t1 = t0.AddMinutes(1);
+            File.SetLastWriteTimeUtc(ledger, t1);
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            checksGate = gate; checksStarted = started;
+            pending = desk.CheckLedgerStampForQa();
+            await started.Task;
+            inFlight = Copy();
+            Require(inFlight.Contains("Checks: reading selected ledger.") && !inFlight.Contains("checks verified"),
+                "background checks read left Current during await: " + inFlight);
+            Require(!CheckDetailsEmpty(desk), "background checks read cleared details during await.");
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Checks: 1 of 1 verified, 0 active, 0 planned."),
+                "unchanged background checks success did not restore Current.");
+
+            // Checks background refresh that fails: Reading in flight, Unavailable on failure.
+            var t2 = t1.AddMinutes(1);
+            File.SetLastWriteTimeUtc(ledger, t2);
+            failChecks = true;
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            checksGate = gate; checksStarted = started;
+            pending = desk.CheckLedgerStampForQa();
+            await started.Task;
+            Require(Copy().Contains("Checks: reading selected ledger."), "failing checks read did not report Reading.");
+            gate.SetResult();
+            await pending;
+            Require(Copy().EndsWith("Checks: unavailable."), "failed background checks read did not report unavailable.");
+
+            // Old-generation checks success ignored.
+            failChecks = false;
+            await desk.ReloadChecksForQa();
+            Require(Copy().Contains("Checks: 1 of 1 verified, 0 active, 0 planned."), "checks recovery failed.");
+            var t3 = t2.AddMinutes(1);
+            File.WriteAllText(ledger, Ledger("2026-01-03T10:03:00Z",
+                "race.b\tM0\tCheck B\tactive\t\t",
+                "race.c\tM0\tCheck C\tplanned\t\t"));
+            File.SetLastWriteTimeUtc(ledger, t3);
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            checksGate = gate; checksStarted = started;
+            pending = desk.CheckLedgerStampForQa();
+            await started.Task;
+            Require(Copy().Contains("Checks: reading selected ledger."), "old-gen checks success read did not report Reading.");
+            var t4 = t3.AddMinutes(1);
+            File.WriteAllText(ledger, Ledger("2026-01-03T10:04:00Z",
+                "race.a\tM0\tCheck A\tverified\treports/check.txt\t2026-01-03T10:04:00Z"));
+            File.SetLastWriteTimeUtc(ledger, t4);
+            await desk.ReloadChecksForQa();
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Checks: 1 of 1 verified, 0 active, 0 planned."),
+                "old-gen checks success replaced newer Current state.");
+
+            // Old-generation checks failure ignored.
+            var t5 = t4.AddMinutes(1);
+            File.SetLastWriteTimeUtc(ledger, t5);
+            failChecks = true;
+            gate = new TaskCompletionSource(); started = new TaskCompletionSource();
+            checksGate = gate; checksStarted = started;
+            pending = desk.CheckLedgerStampForQa();
+            await started.Task;
+            Require(Copy().Contains("Checks: reading selected ledger."), "old-gen checks failure read did not report Reading.");
+            var t6 = t5.AddMinutes(1);
+            File.SetLastWriteTimeUtc(ledger, t6);
+            failChecks = false;
+            await desk.ReloadChecksForQa();
+            gate.SetResult();
+            await pending;
+            Require(Copy().Contains("Checks: 1 of 1 verified, 0 active, 0 planned."),
+                "old-gen checks failure replaced newer Current state.");
+        }
+        finally { desk.Close(); }
     }
 
     private static void CheckPartialData(Snapshot data, string preferences)
