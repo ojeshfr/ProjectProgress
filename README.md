@@ -67,9 +67,69 @@ Use actual tabs between fields. States are planned, active or verified. Timestam
 
 While a ledger is selected and the window is visible and not minimized, the app checks its modification time every 20 seconds. Refresh also rereads it. Clear ledger stops the check.
 
+### Agents panel (local metadata feed)
+
+Select **Agents** next to **Copy progress summary** to toggle the collapsible **Agents** section for the selected local project. Each agent card shows the agent name, provider, model, short task label, honest state (`queued`, `running`, `testing`, `waiting`, `complete`, `failed`), UTC observation time, freshness or stale label, and source.
+
+**No automatic discovery yet:** ProjectProgress does not scan the machine for running processes, poll provider APIs or CLIs, or scrape raw transcripts. It only reads explicit local metadata published for the selected project:
+
+- If no feed folder exists for the project, it displays `No agent status data connected.` rather than claiming nothing is running.
+- If the feed folder exists with zero agent files, it displays `Agent status feed connected · 0 agents recorded.`
+- Active states (`queued`, `running`, `testing`, `waiting`) whose latest `observedAt` timestamp is older than 10 minutes are shown as `Stale · no current claim` with their last observed state and time, and are never counted as currently running.
+- Terminal states (`complete`, `failed`) remain visible as `Historical` records.
+- Malformed, oversized, future-dated, or mismatched files are rejected and disclosed without hiding valid rows.
+
+#### Local metadata contract
+
+The publisher (`publish-agent-status.ps1`) and reader store per-agent JSON files at:
+
+    %LOCALAPPDATA%\ProjectProgress\agents\<project-hash>\<safe-agent-id>.json
+
+`<project-hash>` is the lowercase SHA-256 hex digest of the UTF-8 (no BOM) uppercase invariant canonical local project directory path (trailing separators trimmed except a drive root such as `C:\`). Both reader and publisher reject UNC/network paths, reparse points, unsafe IDs (including Windows reserved device basenames even with extensions such as `CON.foo` or `COM1.x`, and trailing dots), mixed `projectPath`/`projectHash`/`agentId`, control characters, unknown properties, invalid state enums (publisher normalizes valid `-State` values to lowercase), future timestamps (> 30s ahead of UTC), files larger than 8 KiB, and feeds exceeding 32 agent files or 64 directory entries (reporting unavailable with no current claim on overflow). Publishing serializes per-agent writes under a local mutex, rejects strictly older `observedAt` timestamps so stale events cannot overwrite newer records (identical-second updates are allowed as last-writer-wins under the lock so rapid same-second transitions succeed), writes a uniquely scoped temporary file in the same directory, and replaces the target atomically using a uniquely scoped same-directory backup so the previous record stays intact on failure.
+
+Never pass prompts, secrets, credentials, account tokens, or raw transcript excerpts in `-Task` or `-StateDetail`.
+
+#### Coordinator lifecycle integration examples
+
+1. **Initial empty feed or dispatch (`queued` -> `running` -> `testing` -> `complete`/`failed`):**
+
+```powershell
+# Optional: connect an empty feed before dispatching workers
+.\publish-agent-status.ps1 -ProjectPath 'D:\repos\MyApp' -InitializeFeed
+
+# Worker dispatched
+.\publish-agent-status.ps1 -ProjectPath 'D:\repos\MyApp' -AgentId 'codex-1' `
+  -AgentName 'Codex Worker 1' -Provider 'openai-codex' -Model 'gpt-5.3-codex' `
+  -Task 'Implement schema validation' -State 'running' -Source 'codex-json'
+
+# Running test suite
+.\publish-agent-status.ps1 -ProjectPath 'D:\repos\MyApp' -AgentId 'codex-1' `
+  -AgentName 'Codex Worker 1' -Provider 'openai-codex' -Model 'gpt-5.3-codex' `
+  -Task 'Run verification tests' -State 'testing' -Source 'codex-json'
+
+# Verified completion
+.\publish-agent-status.ps1 -ProjectPath 'D:\repos\MyApp' -AgentId 'codex-1' `
+  -AgentName 'Codex Worker 1' -Provider 'openai-codex' -Model 'gpt-5.3-codex' `
+  -Task 'Implement schema validation' -State 'complete' -Source 'codex-json'
+```
+
+2. **Codex (`codex exec --json`) structured lifecycle events:** A coordinator consuming JSONL events from `codex exec --json` maps verified lifecycle events (`thread.started`/`turn.started` -> `running`, tool/test verification -> `testing`, `turn.completed` -> `complete`, `turn.failed` -> `failed`) and refreshes heartbeats while work is actively observed, keeping `-Task` concise.
+
+3. **Antigravity (`agy conversations list` / agent view):** `agy conversations list` is read-only and `"active"` means an open session rather than guaranteed running work, while agent view waiting states include `approve`, `choose`, `input`, and `error`. A coordinator publishes verified wait/session transitions explicitly:
+
+```powershell
+.\publish-agent-status.ps1 -ProjectPath 'D:\repos\MyApp' -AgentId 'agy-review' `
+  -AgentName 'Antigravity Session' -Provider 'antigravity' -Model 'gemini-3' `
+  -Task 'Awaiting user approval on schema' -State 'waiting' -StateDetail 'approve' `
+  -Source 'agy-session'
+
+# Remove an agent file when dismissed
+.\publish-agent-status.ps1 -ProjectPath 'D:\repos\MyApp' -AgentId 'agy-review' -Remove
+```
+
 ### Permissions and data
 
-The app runs as the current user. It requests no elevation. The dashboard works offline. Once at launch it checks the official GitHub release endpoint for a newer stable version without sending project information, settings, tokens, or telemetry. Updates are not installed automatically. It reads the selected local folder's recognized notes and an explicitly selected app-local ledger. Network paths and redirected or linked paths are rejected. It does not walk the project tree, edit project files, run builds or open evidence labels.
+The app runs as the current user. It requests no elevation. The dashboard works offline. Once at launch it checks the official GitHub release endpoint for a newer stable version without sending project information, settings, tokens, or telemetry. Updates are not installed automatically. It reads the selected local folder's recognized notes, an explicitly selected app-local ledger, and (when the Agents panel is expanded) bounded per-agent JSON metadata files in `%LOCALAPPDATA%\ProjectProgress\agents\<project-hash>`. Network paths and redirected or linked paths are rejected. It does not walk the project tree, edit project files, run builds, invoke external CLIs on polling, or open evidence labels.
 
 The app writes theme and layout preferences to %LOCALAPPDATA%\ProjectProgress\StudioView.json. Keep project notes free of secrets because titles and evidence appear on screen. The helper runs locally without a command shell, with bounded output and an eight-second timeout.
 
@@ -81,6 +141,7 @@ From the source root, run
 
     .\build.ps1
     .\test.ps1
+    .\test-publisher.ps1
 
 The build writes the framework-dependent app to artifacts/windows-x64 and intermediate files to artifacts/build-work. The test writes to artifacts/test-work. Each work or output directory must be empty before a run. Use the OutputDirectory, BuildDirectory or WorkDirectory parameters to choose other locations. The test runs the Rust unit tests and a hidden WPF rendering test with the synthetic demo. Add -IncludeScaleTest to run the Rust test that creates 2,000 temporary files and a 128 MiB file.
 

@@ -39,6 +39,7 @@
               <TextBlock x:Name="ProgressSource" Visibility="Collapsed" FontSize="12" Foreground="{DynamicResource SecondaryBrush}" Margin="0,5,0,0" TextWrapping="Wrap"/>
               <WrapPanel Margin="0,8,0,0">
                 <Button x:Name="CopySummaryControl" Style="{StaticResource ActionButton}" Content="Copy progress summary" Click="CopySummary" Background="{DynamicResource SelectionBrush}"/>
+                <Button x:Name="AgentsControl" Style="{StaticResource ActionButton}" Content="Agents" Click="ToggleAgents" Margin="8,0,0,0" AutomationProperties.Name="Show agents panel"/>
                 <TextBlock x:Name="CopySummaryFeedback" Margin="8,0,0,0" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
               </WrapPanel>
             </StackPanel>
@@ -50,6 +51,25 @@
               <TextBlock x:Name="UnknownTitle" FontSize="16" FontWeight="SemiBold"/>
               <TextBlock x:Name="UnknownText" TextWrapping="Wrap" Foreground="{DynamicResource SecondaryBrush}" LineHeight="20" Margin="0,5,0,0"/>
               <Button Style="{StaticResource ActionButton}" Content="Copy agent prompt" Click="CopyPrompt" Background="{DynamicResource SelectionBrush}" HorizontalAlignment="Left" Margin="0,13,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border x:Name="AgentsPanel" Visibility="Collapsed" BorderBrush="{DynamicResource RuleBrush}" BorderThickness="0,1,0,0" Margin="0,16,0,0" Padding="0,12,0,0">
+            <StackPanel>
+              <Grid x:Name="AgentsHeader">
+                <TextBlock Text="Agents" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                  <Button x:Name="AgentsRefreshControl" Style="{StaticResource ActionButton}" Content="Refresh" Click="RefreshAgents" Padding="8,4" AutomationProperties.Name="Refresh agent status"/>
+                  <Button x:Name="AgentsCollapseControl" Style="{StaticResource ActionButton}" Content="Hide" Click="ToggleAgents" Padding="8,4" Margin="4,0,0,0" AutomationProperties.Name="Hide agents panel"/>
+                </StackPanel>
+              </Grid>
+              <TextBlock x:Name="AgentsText" Text="No project selected. Choose a local project folder to view its agent status feed." Foreground="{DynamicResource SecondaryBrush}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+              <TextBlock x:Name="AgentsSourceText" Visibility="Collapsed" Foreground="{DynamicResource SecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"/>
+              <TextBlock x:Name="AgentsWarningText" Visibility="Collapsed" Foreground="{DynamicResource PrimaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,5,0,0"/>
+              <ScrollViewer x:Name="AgentsDetailScroll" Visibility="Collapsed" MaxHeight="178" Margin="0,9,0,2"
+                Style="{StaticResource DeskScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                Focusable="True" AutomationProperties.Name="Agent status list">
+                <StackPanel x:Name="AgentsDetails" Margin="0,0,12,0"/>
+              </ScrollViewer>
             </StackPanel>
           </Border>
           <Border x:Name="ChecksPanel" Visibility="Collapsed" BorderBrush="{DynamicResource RuleBrush}" BorderThickness="0,1,0,0" Margin="0,16,0,0" Padding="0,12,0,0">

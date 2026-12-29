@@ -33,6 +33,7 @@ internal static class PreviewHarness
         await CheckRetryLifecycle(output);
         await CheckProjectPolling(output);
         await CheckReadStateRace(output);
+        await CheckAgentStatus(output);
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3);
         Save(Capture(desk), Path.Combine(output, "provenance.png"));
@@ -924,6 +925,598 @@ internal static class PreviewHarness
                 "old-gen checks failure replaced newer Current state.");
         }
         finally { desk.Close(); }
+    }
+
+    private static async Task CheckAgentStatus(string output)
+    {
+        static void Require(bool ok, string message)
+        {
+            if (!ok) throw new InvalidOperationException("Agent status QA: " + message);
+        }
+        static string AgentDetailText(Desk desk)
+        {
+            static IEnumerable<string> Read(DependencyObject d)
+            {
+                if (d is TextBlock tb) yield return tb.Text;
+                int count = VisualTreeHelper.GetChildrenCount(d);
+                for (int i = 0; i < count; i++)
+                {
+                    foreach (var s in Read(VisualTreeHelper.GetChild(d, i))) yield return s;
+                }
+                if (d is ContentControl cc && cc.Content is DependencyObject child && count == 0)
+                {
+                    foreach (var s in Read(child)) yield return s;
+                }
+            }
+            return string.Join("\n", Read((StackPanel)desk.FindName("AgentsDetails")));
+        }
+        static string MakeJson(
+            string projectPath,
+            string projectHash,
+            string agentId,
+            string agentName,
+            string provider,
+            string model,
+            string task,
+            string state,
+            string observedAt,
+            string source = "coordinator",
+            string stateDetail = "",
+            int schemaVersion = 1,
+            string? extraProp = null)
+        {
+            static string Esc(string v) => System.Text.Json.JsonSerializer.Serialize(v);
+            var extra = extraProp is null ? "" : $",\"secretToken\":{Esc(extraProp)}";
+            return $"{{\"schemaVersion\":{schemaVersion},\"projectPath\":{Esc(projectPath)},\"projectHash\":{Esc(projectHash)}," +
+                   $"\"agentId\":{Esc(agentId)},\"agentName\":{Esc(agentName)},\"provider\":{Esc(provider)},\"model\":{Esc(model)}," +
+                   $"\"task\":{Esc(task)},\"state\":{Esc(state)},\"stateDetail\":{Esc(stateDetail)}," +
+                   $"\"observedAt\":{Esc(observedAt)},\"source\":{Esc(source)}{extra}}}";
+        }
+
+        string root = Path.Combine(output, "agent-status-" + Guid.NewGuid().ToString("N"));
+        string projA = Path.Combine(root, "project-a");
+        string projB = Path.Combine(root, "project-b");
+        string projC = Path.Combine(root, "project-c");
+        string agentsRoot = Path.Combine(root, "agents-root");
+        Directory.CreateDirectory(projA);
+        Directory.CreateDirectory(projB);
+        Directory.CreateDirectory(projC);
+        Directory.CreateDirectory(agentsRoot);
+        File.WriteAllText(Path.Combine(projA, "PROGRESS.md"), "- [x] Alpha milestone\n");
+        File.WriteAllText(Path.Combine(projB, "PROGRESS.md"), "- [ ] Beta milestone\n");
+        File.WriteAllText(Path.Combine(projC, "PROGRESS.md"), "- [ ] Gamma milestone\n");
+
+        // Canonical path & safe ID validation.
+        Require(AgentStatusStore.CanonicalProjectPath(projA + "\\") == AgentStatusStore.CanonicalProjectPath(projA),
+            "trailing separator changed canonical path.");
+        Require(AgentStatusStore.ComputeProjectHash(projA.ToLowerInvariant()) ==
+                AgentStatusStore.ComputeProjectHash(projA.ToUpperInvariant() + "/"),
+            "case/slash canonical hash mismatch.");
+        Require(AgentStatusStore.IsSafeAgentId("worker-1.a_b"), "valid agent id rejected.");
+        foreach (string badId in new[]
+        {
+            "", "..bad", "bad..id", "bad id", "bad/id", "agent.", "a.",
+            "CON", "lpt1", "CON.foo", "AUX.x", "COM1.x", "LPT9.x", "nul.bar", "PRN.1",
+            "bad\nid", "bad\0id", new string('a', 65)
+        })
+            Require(!AgentStatusStore.IsSafeAgentId(badId), $"unsafe agent id accepted: {badId}");
+
+        bool uncRejected = false;
+        try { AgentStatusStore.ResolveFeedDirectory(@"\\server\share\repo", agentsRoot); }
+        catch (IOException) { uncRejected = true; }
+        Require(uncRejected, "UNC project path was not rejected.");
+
+        bool ctrlPathRejected = false;
+        try { AgentStatusStore.ResolveFeedDirectory(projA + "\n", agentsRoot); }
+        catch (IOException) { ctrlPathRejected = true; }
+        Require(ctrlPathRejected, "Control char in project path was not rejected.");
+
+        DateTime now = new(2026, 12, 29, 15, 30, 0, DateTimeKind.Utc);
+        var desk = new Desk(ViewSettings.Default, Path.Combine(root, "preferences.json"))
+        {
+            agentsRootForQa = agentsRoot,
+            agentClockForQa = () => now
+        };
+        var agentsText = (TextBlock)desk.FindName("AgentsText");
+        var agentsSource = (TextBlock)desk.FindName("AgentsSourceText");
+        var agentsWarning = (TextBlock)desk.FindName("AgentsWarningText");
+        var agentsDetails = (StackPanel)desk.FindName("AgentsDetails");
+        var agentsScroll = (ScrollViewer)desk.FindName("AgentsDetailScroll");
+        var agentsControl = (Button)desk.FindName("AgentsControl");
+        var agentsRefreshControl = (Button)desk.FindName("AgentsRefreshControl");
+        var agentsCollapseControl = (Button)desk.FindName("AgentsCollapseControl");
+        var agentsPanel = (Border)desk.FindName("AgentsPanel");
+        var agentsHeader = (Grid)desk.FindName("AgentsHeader");
+        var mainScroller = (ScrollViewer)desk.FindName("Scroller");
+
+        bool closed = false;
+        try
+        {
+            // No project selected.
+            await desk.ToggleAgentsForQa(true);
+            Require(agentsPanel.Visibility == Visibility.Visible, "Agents panel did not expand.");
+            Require(agentsText.Text.StartsWith("No project selected"), "No-project state wording mismatch: " + agentsText.Text);
+            Require(!desk.AgentPollingForQa, "Agent polling enabled without a selected project.");
+
+            // Selected project with missing feed folder -> "No agent status data connected." (never "nothing running").
+            await desk.OpenProjectForQa(projA, DataBridge.SnapshotAsync);
+            Require(agentsText.Text == "No agent status data connected.", "Missing feed wording mismatch: " + agentsText.Text);
+            Require(agentsDetails.Children.Count == 0 && agentsScroll.Visibility == Visibility.Collapsed, "Missing feed showed rows.");
+
+            // Empty valid feed folder -> explicit empty valid feed state.
+            string feedA = AgentStatusStore.ResolveFeedDirectory(projA, agentsRoot);
+            string hashA = AgentStatusStore.ComputeProjectHash(AgentStatusStore.CanonicalProjectPath(projA));
+            Directory.CreateDirectory(feedA);
+            await desk.CheckAgentsStampForQa();
+            Require(agentsText.Text.Contains("0 agents recorded"), "Empty valid feed wording mismatch: " + agentsText.Text);
+
+            // Fresh vs stale vs terminal states.
+            File.WriteAllText(Path.Combine(feedA, "w-run.json"),
+                MakeJson(projA, hashA, "w-run", "Codex Runner", "openai-codex", "gpt-5.3-codex", "Verify API contract", "running", "2026-12-29T15:29:00Z", "codex-json"));
+            File.WriteAllText(Path.Combine(feedA, "w-test.json"),
+                MakeJson(projA, hashA, "w-test", "Test Runner", "openai-codex", "gpt-5.3-codex", "Run unit tests", "testing", "2026-12-29T15:28:00Z", "coordinator"));
+            File.WriteAllText(Path.Combine(feedA, "w-wait.json"),
+                MakeJson(projA, hashA, "w-wait", "Agy Reviewer", "antigravity", "gemini-3", "Confirm schema edit", "waiting", "2026-12-29T15:27:00Z", "agy-session", "approve"));
+            File.WriteAllText(Path.Combine(feedA, "w-queue.json"),
+                MakeJson(projA, hashA, "w-queue", "Queued Worker", "coordinator", "", "Await dispatch slot", "queued", "2026-12-29T15:26:00Z", "coordinator"));
+            File.WriteAllText(Path.Combine(feedA, "w-stale.json"),
+                MakeJson(projA, hashA, "w-stale", "Old Runner", "openai-codex", "gpt-5.3-codex", "Legacy task", "running", "2026-12-29T15:18:00Z", "coordinator"));
+            File.WriteAllText(Path.Combine(feedA, "w-done.json"),
+                MakeJson(projA, hashA, "w-done", "Completed Worker", "antigravity", "gemini-3", "Draft spec", "complete", "2026-12-29T15:00:00Z", "coordinator"));
+            File.WriteAllText(Path.Combine(feedA, "w-fail.json"),
+                MakeJson(projA, hashA, "w-fail", "Failed Worker", "openai-codex", "gpt-5.3-codex", "Broken build", "failed", "2026-12-29T14:45:00Z", "coordinator"));
+
+            await desk.CheckAgentsStampForQa();
+            Require(agentsDetails.Children.Count == 7, "Expected 7 agent rows.");
+            Require(agentsText.Text.Contains("1 running") && agentsText.Text.Contains("1 testing") &&
+                    agentsText.Text.Contains("1 waiting") && agentsText.Text.Contains("1 queued") &&
+                    agentsText.Text.Contains("1 stale (no current claim)") && agentsText.Text.Contains("1 failed") &&
+                    agentsText.Text.Contains("1 complete"),
+                "Summary miscounted fresh/stale/terminal states: " + agentsText.Text);
+            Require(agentsSource.Text.Contains("2026-12-29T15:29:00Z") && agentsSource.Text.Contains("codex-json"),
+                "Source/time detail missing: " + agentsSource.Text);
+
+            string detail = AgentDetailText(desk);
+            Require(detail.Contains("Stale · no current claim") && detail.Contains("Last observed as running · 12m ago"),
+                "Stale active agent was not demoted from running.");
+            Require(detail.Contains("Waiting (approve)"), "Waiting detail missing.");
+            Require(detail.Contains("Historical · 30m ago") && detail.Contains("Historical · 45m ago"),
+                "Historical terminal records missing.");
+
+            // Advance clock past 10 minutes without disk changes -> all active agents become stale; never report running!
+            now = now.AddMinutes(11);
+            await desk.CheckAgentsStampForQa();
+            Require(agentsText.Text.StartsWith("0 current · 5 stale (no current claim)"),
+                "Clock advance did not transition fresh agents to stale: " + agentsText.Text);
+            Require(!agentsText.Text.Contains("running"), "Stale-only summary claimed running: " + agentsText.Text);
+
+            // Reset clock and test rejected malicious/unknown/future/mixed inputs alongside one valid file.
+            now = new DateTime(2026, 12, 29, 15, 30, 0, DateTimeKind.Utc);
+            foreach (string f in Directory.GetFiles(feedA)) File.Delete(f);
+            File.WriteAllText(Path.Combine(feedA, "w-run.json"),
+                MakeJson(projA, hashA, "w-run", "Valid Runner", "openai-codex", "gpt-5.3-codex", "Valid task", "running", "2026-12-29T15:29:30Z"));
+            // Temp staging files must be ignored cleanly without warning or rejection.
+            File.WriteAllText(Path.Combine(feedA, ".w-run.1234.tmp"), "{incomplete");
+            File.WriteAllText(Path.Combine(feedA, ".w-run.1234.bak.tmp"), "{backup");
+            File.WriteAllText(Path.Combine(feedA, "bad-enum.json"),
+                MakeJson(projA, hashA, "bad-enum", "Bad Enum", "agy", "m", "t", "active", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-case.json"),
+                MakeJson(projA, hashA, "bad-case", "Bad Case", "agy", "m", "t", "Running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-future.json"),
+                MakeJson(projA, hashA, "bad-future", "Future", "agy", "m", "t", "running", "2026-12-29T15:30:31Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-hash.json"),
+                MakeJson(projA, new string('0', 64), "bad-hash", "Wrong Hash", "agy", "m", "t", "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-project.json"),
+                MakeJson(projB, hashA, "bad-project", "Mixed Project", "agy", "m", "t", "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-unc.json"),
+                MakeJson(@"\\server\share\repo", hashA, "bad-unc", "UNC", "agy", "m", "t", "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-id.json"),
+                MakeJson(projA, hashA, "other-id", "Mismatch ID", "agy", "m", "t", "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-ctrl.json"),
+                MakeJson(projA, hashA, "bad-ctrl", "Ctrl", "agy", "m", "line1\nline2", "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-oversize.json"),
+                MakeJson(projA, hashA, "bad-oversize", "Oversize", "agy", "m", new string('x', 121), "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-extra.json"),
+                MakeJson(projA, hashA, "bad-extra", "Secret", "agy", "m", "t", "running", "2026-12-29T15:29:00Z", extraProp: "TOKEN_LEAK"));
+            File.WriteAllText(Path.Combine(feedA, "bad-schema.json"),
+                MakeJson(projA, hashA, "bad-schema", "Schema 2", "agy", "m", "t", "running", "2026-12-29T15:29:00Z", schemaVersion: 2));
+            File.WriteAllText(Path.Combine(feedA, "bad-dup.json"),
+                MakeJson(projA, hashA, "bad-dup", "Dup", "agy", "m", "t", "complete", "2026-12-29T15:29:00Z").Replace("\"state\":\"complete\"", "\"state\":\"complete\",\"state\":\"running\""));
+            File.WriteAllText(Path.Combine(feedA, "agent..json"),
+                MakeJson(projA, hashA, "agent.", "Trailing Dot", "agy", "m", "t", "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "..badname.json"),
+                MakeJson(projA, hashA, "..badname", "Bad Name", "agy", "m", "t", "running", "2026-12-29T15:29:00Z"));
+            File.WriteAllText(Path.Combine(feedA, "bad-bigfile.json"),
+                MakeJson(projA, hashA, "bad-bigfile", "Big", "agy", "m", "t", "running", "2026-12-29T15:29:00Z") + new string(' ', 9000));
+            Directory.CreateDirectory(Path.Combine(feedA, "bad-dir.json"));
+
+            await desk.CheckAgentsStampForQa();
+            detail = AgentDetailText(desk);
+            Require(agentsDetails.Children.Count == 1 && detail.Contains("Valid Runner"),
+                "Malformed files were not isolated from valid file.");
+            Require(agentsWarning.Visibility == Visibility.Visible && agentsWarning.Text.Contains("malformed status file"),
+                "Malformed files warning was not surfaced.");
+            Require(!agentsWarning.Text.Contains(".w-run.1234"),
+                "Temp staging files triggered malformed warning.");
+            Require(!detail.Contains("TOKEN_LEAK") && !detail.Contains("Bad Enum") && !detail.Contains("Bad Case") &&
+                    !detail.Contains("Mixed Project") && !detail.Contains("Schema 2") && !detail.Contains("Dup") &&
+                    !detail.Contains("Trailing Dot"),
+                "Rejected input leaked into UI.");
+
+            // All malformed -> Unavailable state and cleared rows.
+            File.Delete(Path.Combine(feedA, "w-run.json"));
+            await desk.CheckAgentsStampForQa();
+            Require(agentsText.Text == "Agent status unavailable." && agentsDetails.Children.Count == 0,
+                "All-malformed feed did not show unavailable.");
+
+            // Overflow (> 32 agent files and > 64 directory entries) -> explicit unavailable/no current claim.
+            foreach (string d in Directory.GetDirectories(feedA)) Directory.Delete(d, recursive: true);
+            foreach (string f in Directory.GetFiles(feedA)) File.Delete(f);
+            for (int i = 1; i <= 33; i++)
+            {
+                string id = $"overflow-{i:D2}";
+                File.WriteAllText(Path.Combine(feedA, id + ".json"),
+                    MakeJson(projA, hashA, id, $"Overflow {i}", "coordinator", "", "Task", "running", "2026-12-29T15:29:30Z"));
+            }
+            await desk.CheckAgentsStampForQa();
+            Require(agentsDetails.Children.Count == 0 &&
+                    agentsText.Text.Contains("unavailable", StringComparison.OrdinalIgnoreCase) &&
+                    agentsText.Text.Contains("no current claim", StringComparison.OrdinalIgnoreCase),
+                "33-file overflow did not report unavailable with no current claim: " + agentsText.Text);
+
+            for (int i = 1; i <= 40; i++)
+                File.WriteAllText(Path.Combine(feedA, $"extra-{i:D2}.txt"), "extra");
+            Require(AgentStatusStore.AgentFeedFingerprint(projA, agentsRoot) == "overflow",
+                "Directory entry overflow was not detected as 'overflow' by fingerprint.");
+            await desk.CheckAgentsStampForQa();
+            Require(agentsDetails.Children.Count == 0 &&
+                    agentsText.Text.Contains("unavailable", StringComparison.OrdinalIgnoreCase) &&
+                    agentsText.Text.Contains("no current claim", StringComparison.OrdinalIgnoreCase),
+                "65-entry directory overflow did not report unavailable with no current claim: " + agentsText.Text);
+
+            // Feed path is a file instead of a directory -> Unavailable.
+            foreach (string f in Directory.GetFiles(feedA)) File.Delete(f);
+            Directory.Delete(feedA);
+            File.WriteAllText(feedA, "not-a-directory");
+            var fileFeed = AgentStatusStore.ReadFeed(projA, now, agentsRoot);
+            Require(fileFeed.Kind == AgentFeedKind.Unavailable && fileFeed.Records.Length == 0,
+                "File at feed directory path did not report Unavailable.");
+            File.Delete(feedA);
+            Directory.CreateDirectory(feedA);
+
+            // Restore 2 valid files for polling, layout/theme, compact, and race checks.
+            File.WriteAllText(Path.Combine(feedA, "w-run.json"),
+                MakeJson(projA, hashA, "w-run", "Valid Runner", "openai-codex", "gpt-5.3-codex", "Check layout", "running", "2026-12-29T15:29:30Z"));
+            File.WriteAllText(Path.Combine(feedA, "w-wait.json"),
+                MakeJson(projA, hashA, "w-wait", "Agy Session", "antigravity", "gemini-3", "Review patch", "waiting", "2026-12-29T15:29:00Z", "agy-session", "input"));
+            await desk.CheckAgentsStampForQa();
+            Require(agentsDetails.Children.Count == 2, "Clean restore failed.");
+
+            // Compact 500px and 25 theme/layout combinations.
+            Capture(desk);
+            Save(Capture(desk), Path.Combine(output, "agents-panel.png"));
+            desk.ApplyWidth(500);
+            Save(Capture(desk, 500, 425), Path.Combine(output, "agents-compact.png"));
+
+            string MeasureAndVerifyCompactButton(Button btn, string label, bool requireInsideViewportHeight)
+            {
+                var rootEl = (FrameworkElement)desk.Content;
+                var margin = btn.Margin;
+                var desired = btn.DesiredSize;
+                double desiredContentW = Math.Max(0, desired.Width - margin.Left - margin.Right);
+                double desiredContentH = Math.Max(0, desired.Height - margin.Top - margin.Bottom);
+                var bounds = btn.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, btn.ActualWidth, btn.ActualHeight));
+                var viewport = mainScroller.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, mainScroller.ViewportWidth, mainScroller.ViewportHeight));
+                string metrics = $"{label}: margin=({margin.Left:F1},{margin.Top:F1},{margin.Right:F1},{margin.Bottom:F1}) " +
+                                 $"desired=({desired.Width:F2},{desired.Height:F2}) desiredContent=({desiredContentW:F2},{desiredContentH:F2}) " +
+                                 $"actual=({btn.ActualWidth:F2},{btn.ActualHeight:F2}) " +
+                                 $"bounds=({bounds.Left:F2},{bounds.Top:F2},{bounds.Right:F2},{bounds.Bottom:F2}) " +
+                                 $"viewport=({viewport.Left:F2},{viewport.Top:F2},{viewport.Right:F2},{viewport.Bottom:F2}) " +
+                                 $"vis={btn.Visibility} enabled={btn.IsEnabled} focusable={btn.Focusable} tabStop={btn.IsTabStop}";
+                bool insideHorizontal = bounds.Left >= viewport.Left - 0.5 && bounds.Right <= viewport.Right + 0.5;
+                bool insideVertical = !requireInsideViewportHeight || (bounds.Top >= viewport.Top - 0.5 && bounds.Bottom <= viewport.Bottom + 0.5);
+                bool ok = btn.Visibility == Visibility.Visible &&
+                          btn.IsEnabled &&
+                          btn.Focusable &&
+                          btn.IsTabStop &&
+                          btn.ActualWidth > 0 && btn.ActualHeight > 0 &&
+                          btn.ActualWidth + 0.5 >= desiredContentW &&
+                          btn.ActualHeight + 0.5 >= desiredContentH &&
+                          insideHorizontal &&
+                          insideVertical;
+                Require(ok, $"Compact {label} button is clipped or inaccessible. {metrics}");
+                return metrics;
+            }
+
+            var compactMetrics = new[]
+            {
+                MeasureAndVerifyCompactButton(agentsControl, "AgentsControl", requireInsideViewportHeight: true),
+                MeasureAndVerifyCompactButton(agentsRefreshControl, "AgentsRefreshControl", requireInsideViewportHeight: false),
+                MeasureAndVerifyCompactButton(agentsCollapseControl, "AgentsCollapseControl", requireInsideViewportHeight: false)
+            };
+            File.WriteAllLines(Path.Combine(output, "agents-compact-metrics.txt"), compactMetrics);
+            Require(agentsScroll.ActualHeight <= agentsScroll.MaxHeight + 1 && agentsPanel.ActualWidth <= 500,
+                "Compact Agents panel exceeded bounds.");
+
+            desk.ApplyWidth(740);
+            var themes = (StackPanel)desk.FindName("ThemeChoices");
+            var layouts = (StackPanel)desk.FindName("LayoutChoices");
+            MotionPolicy.TestEnabled = false;
+            for (int t = 0; t < themes.Children.Count; t++)
+            {
+                ((RadioButton)themes.Children[t]).IsChecked = true;
+                for (int l = 0; l < layouts.Children.Count; l++)
+                {
+                    ((RadioButton)layouts.Children[l]).IsChecked = true;
+                    var firstCard = (Border)((Button)agentsDetails.Children[0]).Content;
+                    Require(agentsDetails.Children.Count == 2 &&
+                            Equals(agentsText.Foreground, desk.FindResource("SecondaryBrush")) &&
+                            Equals(firstCard.Background, desk.FindResource("SelectionBrush")),
+                        $"Theme {t + 1}/Layout {l + 1} broke Agents panel.");
+                }
+            }
+            ((RadioButton)themes.Children[0]).IsChecked = true;
+            ((RadioButton)layouts.Children[0]).IsChecked = true;
+            MotionPolicy.TestEnabled = null;
+
+            // Window visibility / collapse polling lifecycle.
+            Require(!desk.AgentPollingForQa, "Hidden window polled agents.");
+            desk.WindowStartupLocation = WindowStartupLocation.Manual;
+            desk.Left = desk.Top = -32000;
+            desk.ShowActivated = desk.ShowInTaskbar = false;
+            desk.Show();
+            Require(desk.AgentPollingForQa, "Visible expanded Agents panel did not start polling.");
+            await desk.ToggleAgentsForQa(false);
+            Require(!desk.AgentPollingForQa, "Collapsed Agents panel continued polling.");
+            await desk.ToggleAgentsForQa(true);
+            Require(desk.AgentPollingForQa, "Re-expanded Agents panel did not resume polling.");
+            desk.WindowState = WindowState.Minimized;
+            Require(!desk.AgentPollingForQa, "Minimized window polled agents.");
+            desk.WindowState = WindowState.Normal;
+            Require(desk.AgentPollingForQa, "Restored window did not resume agent polling.");
+
+            // One user-initiated expansion brings heading/first card into view after render; polling does not re-scroll.
+            var tenMilestones = Enumerable.Range(1, 10)
+                .Select(i => new Milestone($"M{i}", $"Milestone {i} layout anchor", "In progress", "Synthetic row", false))
+                .ToArray();
+            desk.SetSnapshot(new Snapshot("Project A", "PROGRESS.md", tenMilestones));
+            for (int i = 1; i <= 6; i++)
+            {
+                string id = i == 1 ? "w-run" : $"w-extra-{i}";
+                File.WriteAllText(Path.Combine(feedA, id + ".json"),
+                    MakeJson(projA, hashA, id, $"Agent {i}", "openai-codex", "gpt-5.3-codex", $"Task {i}", i == 1 ? "running" : "queued", $"2026-12-29T15:29:{30 - i:D2}Z"));
+            }
+            await desk.ToggleAgentsForQa(false);
+            mainScroller.ScrollToTop();
+            Capture(desk);
+            await desk.ToggleAgentsForQa(true);
+            Capture(desk);
+            var rootVisual = (FrameworkElement)desk.Content;
+            var viewportRect = mainScroller.TransformToAncestor(rootVisual).TransformBounds(new Rect(0, 0, mainScroller.ViewportWidth, mainScroller.ViewportHeight));
+            var headerRect = agentsHeader.TransformToAncestor(rootVisual).TransformBounds(new Rect(0, 0, agentsHeader.ActualWidth, agentsHeader.ActualHeight));
+            var firstCardEl = (FrameworkElement)agentsDetails.Children[0];
+            var firstCardRect = firstCardEl.TransformToAncestor(rootVisual).TransformBounds(new Rect(0, 0, firstCardEl.ActualWidth, firstCardEl.ActualHeight));
+            Require(headerRect.Top >= viewportRect.Top - 1 && headerRect.Bottom <= viewportRect.Bottom + 1,
+                $"Expanding Agents panel did not bring heading into view (header={headerRect}, viewport={viewportRect}).");
+            Require(firstCardRect.Top >= viewportRect.Top - 1 && firstCardRect.Bottom <= viewportRect.Bottom + 1,
+                $"Expanding Agents panel did not bring first card into view (card={firstCardRect}, viewport={viewportRect}).");
+
+            // Polling update must NOT repeatedly scroll the outer Scroller back to AgentsPanel.
+            mainScroller.ScrollToTop();
+            Capture(desk);
+            double offsetBeforePoll = mainScroller.VerticalOffset;
+            File.WriteAllText(Path.Combine(feedA, "w-run.json"),
+                MakeJson(projA, hashA, "w-run", "Agent 1", "openai-codex", "gpt-5.3-codex", "Updated poll task", "testing", "2026-12-29T15:29:35Z"));
+            await desk.CheckAgentsStampForQa();
+            Capture(desk);
+            Require(Math.Abs(mainScroller.VerticalOffset - offsetBeforePoll) < 0.5 && AgentDetailText(desk).Contains("Updated poll task"),
+                "Polling unexpectedly re-scrolled outer viewport or missed update.");
+
+            // Deterministic held-task test: known changed feed in flight clears stale running rows / shows reading-no-current-claim,
+            // restores same data (and updated data) while preserving focus and scroll offset.
+            static (string Id, string Name, string Text)[] CaptureAgentRows(StackPanel panel)
+            {
+                static IEnumerable<string> ReadText(DependencyObject d)
+                {
+                    if (d is TextBlock tb) yield return tb.Text;
+                    int count = VisualTreeHelper.GetChildrenCount(d);
+                    for (int i = 0; i < count; i++)
+                    {
+                        foreach (var s in ReadText(VisualTreeHelper.GetChild(d, i))) yield return s;
+                    }
+                    if (d is ContentControl cc && cc.Content is DependencyObject child && count == 0)
+                    {
+                        foreach (var s in ReadText(child)) yield return s;
+                    }
+                }
+                return panel.Children.OfType<Button>()
+                    .Select(b => (
+                        Id: b.Tag as string ?? "<null>",
+                        Name: System.Windows.Automation.AutomationProperties.GetName(b) ?? "",
+                        Text: string.Join(" | ", ReadText(b))))
+                    .ToArray();
+            }
+            string DescribeFocus()
+            {
+                var el = System.Windows.Input.FocusManager.GetFocusedElement(desk);
+                if (el is null) return "<null>";
+                if (el is FrameworkElement fe)
+                    return fe.Tag is string tag ? $"Tag={tag}" : $"{fe.GetType().Name}:{fe.Name}";
+                return el.GetType().Name;
+            }
+            static string DescribeIds((string Id, string Name, string Text)[] rows) =>
+                string.Join(",", rows.Select(r => r.Id));
+            static string FirstRowDiff((string Id, string Name, string Text)[] expected, (string Id, string Name, string Text)[] actual)
+            {
+                int n = Math.Min(expected.Length, actual.Length);
+                for (int i = 0; i < n; i++)
+                {
+                    if (expected[i] != actual[i])
+                        return $"idx={i} expected=({expected[i].Id}; {expected[i].Name}; {expected[i].Text}) actual=({actual[i].Id}; {actual[i].Name}; {actual[i].Text})";
+                }
+                return expected.Length == actual.Length ? "none" : $"length expected={expected.Length} actual={actual.Length}";
+            }
+
+            Capture(desk);
+            var expectedFixtureIds = new[] { "w-extra-2", "w-extra-3", "w-extra-4", "w-extra-5", "w-extra-6", "w-run", "w-wait" };
+            var rowsBeforeSame = CaptureAgentRows(agentsDetails);
+            Require(rowsBeforeSame.Select(r => r.Id).OrderBy(id => id, StringComparer.Ordinal).SequenceEqual(expectedFixtureIds, StringComparer.Ordinal),
+                $"Held-read fixture IDs mismatch before test (count={rowsBeforeSame.Length}, ids=[{DescribeIds(rowsBeforeSame)}], expected=[{string.Join(",", expectedFixtureIds)}]).");
+            Require(agentsScroll.ScrollableHeight > 0, "AgentsDetailScroll must be scrollable for scroll-preservation QA.");
+            double targetScroll = Math.Min(36, agentsScroll.ScrollableHeight);
+            agentsScroll.ScrollToVerticalOffset(targetScroll);
+            Capture(desk);
+            var targetFocusBtn = agentsDetails.Children.OfType<Button>().First(b => (string)b.Tag == "w-run");
+            System.Windows.Input.FocusManager.SetFocusedElement(desk, targetFocusBtn);
+
+            // Held read returning SAME data.
+            File.SetLastWriteTimeUtc(Path.Combine(feedA, "w-run.json"), new DateTime(2026, 12, 29, 15, 29, 36, DateTimeKind.Utc));
+            var gateSame = new TaskCompletionSource();
+            var startedSame = new TaskCompletionSource();
+            desk.agentReaderForQa = async (path, ts) =>
+            {
+                startedSame.SetResult();
+                await gateSame.Task;
+                return AgentStatusStore.ReadFeed(path, ts, agentsRoot);
+            };
+            var pendingSame = desk.CheckAgentsStampForQa();
+            await startedSame.Task;
+            desk.agentReaderForQa = null;
+            Require(agentsDetails.Children.Count == 0 && agentsScroll.Visibility == Visibility.Collapsed &&
+                    agentsText.Text.Contains("Reading", StringComparison.OrdinalIgnoreCase) &&
+                    agentsText.Text.Contains("no current claim", StringComparison.OrdinalIgnoreCase) &&
+                    !agentsText.Text.Contains("running", StringComparison.OrdinalIgnoreCase) &&
+                    !agentsText.Text.Contains("testing", StringComparison.OrdinalIgnoreCase),
+                "Changed feed in flight left stale active state or omitted reading/no-current-claim: " + agentsText.Text);
+            gateSame.SetResult();
+            await pendingSame;
+            Capture(desk);
+            var rowsAfterSame = CaptureAgentRows(agentsDetails);
+            bool sameRowsExact = rowsBeforeSame.SequenceEqual(rowsAfterSame);
+            bool sameOffsetOk = Math.Abs(agentsScroll.VerticalOffset - targetScroll) <= 1.0;
+            var newFocusBtnSame = agentsDetails.Children.OfType<Button>().FirstOrDefault(b => (string)b.Tag == "w-run");
+            bool sameFocusOk = System.Windows.Input.FocusManager.GetFocusedElement(desk) is Button restoredSame &&
+                newFocusBtnSame is not null &&
+                ReferenceEquals(restoredSame, newFocusBtnSame) &&
+                !ReferenceEquals(restoredSame, targetFocusBtn) &&
+                (string)restoredSame.Tag == "w-run";
+            Require(sameRowsExact && sameOffsetOk && sameFocusOk,
+                $"Same-data async restore failed (count={rowsAfterSame.Length}/{rowsBeforeSame.Length}, " +
+                $"ids=[{DescribeIds(rowsAfterSame)}], expectedIds=[{DescribeIds(rowsBeforeSame)}], " +
+                $"rowsMatch={sameRowsExact}, diff={FirstRowDiff(rowsBeforeSame, rowsAfterSame)}, " +
+                $"offset={agentsScroll.VerticalOffset:F2}, target={targetScroll:F2}, scrollable={agentsScroll.ScrollableHeight:F2}, " +
+                $"focus={DescribeFocus()}, liveNewFocus={sameFocusOk}).");
+
+            // Held read returning UPDATED data (testing -> complete), still preserving scroll, focus, and all other rows.
+            var rowsBeforeUpdate = rowsAfterSame;
+            var focusBtnBeforeUpdate = newFocusBtnSame!;
+            File.WriteAllText(Path.Combine(feedA, "w-run.json"),
+                MakeJson(projA, hashA, "w-run", "Agent 1", "openai-codex", "gpt-5.3-codex", "Finished task", "complete", "2026-12-29T15:29:40Z"));
+            var gateUpdate = new TaskCompletionSource();
+            var startedUpdate = new TaskCompletionSource();
+            desk.agentReaderForQa = async (path, ts) =>
+            {
+                startedUpdate.SetResult();
+                await gateUpdate.Task;
+                return AgentStatusStore.ReadFeed(path, ts, agentsRoot);
+            };
+            var pendingUpdate = desk.CheckAgentsStampForQa();
+            await startedUpdate.Task;
+            desk.agentReaderForQa = null;
+            Require(agentsDetails.Children.Count == 0 && agentsText.Text.Contains("no current claim", StringComparison.OrdinalIgnoreCase),
+                "Updated feed in flight did not clear rows / show no-current-claim.");
+            gateUpdate.SetResult();
+            await pendingUpdate;
+            Capture(desk);
+            var rowsAfterUpdate = CaptureAgentRows(agentsDetails);
+            bool updateIdSetOk = rowsBeforeUpdate.Select(r => r.Id).OrderBy(id => id, StringComparer.Ordinal)
+                .SequenceEqual(rowsAfterUpdate.Select(r => r.Id).OrderBy(id => id, StringComparer.Ordinal), StringComparer.Ordinal);
+            var updatedRunRow = rowsAfterUpdate.FirstOrDefault(r => r.Id == "w-run");
+            bool updatedRunMovedTerminal = rowsAfterUpdate.Length > 0 && rowsAfterUpdate[^1].Id == "w-run";
+            bool updatedRunStateOk = updatedRunRow.Id == "w-run" &&
+                updatedRunRow.Text.Contains("Finished task", StringComparison.Ordinal) &&
+                updatedRunRow.Text.Contains("Complete", StringComparison.Ordinal) &&
+                updatedRunRow.Text.Contains("Historical", StringComparison.Ordinal) &&
+                updatedRunRow.Text.Contains("2026-12-29T15:29:40Z", StringComparison.Ordinal) &&
+                !updatedRunRow.Text.Contains("Updated poll task", StringComparison.Ordinal) &&
+                !updatedRunRow.Text.Contains("Testing", StringComparison.Ordinal) &&
+                updatedRunRow.Name.Contains("Complete", StringComparison.Ordinal) &&
+                updatedRunRow.Name.Contains("Finished task", StringComparison.Ordinal);
+            var otherRowsBefore = rowsBeforeUpdate.Where(r => r.Id != "w-run").ToArray();
+            var otherRowsAfter = rowsAfterUpdate.Where(r => r.Id != "w-run").ToArray();
+            bool otherRowsPreserved = otherRowsBefore.SequenceEqual(otherRowsAfter);
+            bool updateOffsetOk = Math.Abs(agentsScroll.VerticalOffset - targetScroll) <= 1.0;
+            var newFocusBtnUpdate = agentsDetails.Children.OfType<Button>().FirstOrDefault(b => (string)b.Tag == "w-run");
+            bool updateFocusOk = System.Windows.Input.FocusManager.GetFocusedElement(desk) is Button restoredUpdate &&
+                newFocusBtnUpdate is not null &&
+                ReferenceEquals(restoredUpdate, newFocusBtnUpdate) &&
+                !ReferenceEquals(restoredUpdate, focusBtnBeforeUpdate) &&
+                (string)restoredUpdate.Tag == "w-run";
+            Require(updateIdSetOk && updatedRunMovedTerminal && updatedRunStateOk && otherRowsPreserved && updateOffsetOk && updateFocusOk,
+                $"Updated async feed restore failed (count={rowsAfterUpdate.Length}/{rowsBeforeUpdate.Length}, " +
+                $"ids=[{DescribeIds(rowsAfterUpdate)}], expectedSet=[{DescribeIds(rowsBeforeUpdate)}], " +
+                $"idSetOk={updateIdSetOk}, wRunTerminal={updatedRunMovedTerminal}, wRunStateOk={updatedRunStateOk}, " +
+                $"otherRowsPreserved={otherRowsPreserved}, otherDiff={FirstRowDiff(otherRowsBefore, otherRowsAfter)}, " +
+                $"offset={agentsScroll.VerticalOffset:F2}, target={targetScroll:F2}, scrollable={agentsScroll.ScrollableHeight:F2}, " +
+                $"focus={DescribeFocus()}, liveNewFocus={updateFocusOk}).");
+
+            // Held read on projA while switching to projB, and held read on projB while switching to projC (no feed).
+            string feedB = AgentStatusStore.ResolveFeedDirectory(projB, agentsRoot);
+            string hashB = AgentStatusStore.ComputeProjectHash(AgentStatusStore.CanonicalProjectPath(projB));
+            Directory.CreateDirectory(feedB);
+            File.WriteAllText(Path.Combine(feedB, "b-worker.json"),
+                MakeJson(projB, hashB, "b-worker", "Project B Tester", "openai-codex", "gpt-5.3-codex", "Run B suite", "testing", "2026-12-29T15:29:40Z"));
+
+            var gateA = new TaskCompletionSource();
+            var startedA = new TaskCompletionSource();
+            desk.agentReaderForQa = async (path, ts) =>
+            {
+                startedA.SetResult();
+                await gateA.Task;
+                return AgentStatusStore.ReadFeed(path, ts, agentsRoot);
+            };
+            var pendingA = desk.CheckAgentsStampForQa();
+            await startedA.Task;
+            desk.agentReaderForQa = null;
+            await desk.OpenProjectForQa(projB, DataBridge.SnapshotAsync);
+            Require(agentsDetails.Children.Count == 1 && AgentDetailText(desk).Contains("Project B Tester"),
+                "Switching to projB did not clear projA rows immediately.");
+            gateA.SetResult();
+            await pendingA;
+            Require(agentsDetails.Children.Count == 1 && AgentDetailText(desk).Contains("Project B Tester") &&
+                    !AgentDetailText(desk).Contains("Valid Runner"),
+                "Held read from projA republished over projB.");
+
+            var gateB = new TaskCompletionSource();
+            var startedB = new TaskCompletionSource();
+            desk.agentReaderForQa = async (path, ts) =>
+            {
+                startedB.SetResult();
+                await gateB.Task;
+                return AgentStatusStore.ReadFeed(path, ts, agentsRoot);
+            };
+            var pendingB = desk.CheckAgentsStampForQa();
+            await startedB.Task;
+            desk.agentReaderForQa = null;
+            await desk.OpenProjectForQa(projC, DataBridge.SnapshotAsync);
+            Require(agentsDetails.Children.Count == 0 && agentsText.Text == "No agent status data connected.",
+                "Switching to projC did not clear projB rows immediately.");
+            gateB.SetResult();
+            await pendingB;
+            Require(agentsDetails.Children.Count == 0 && agentsText.Text == "No agent status data connected.",
+                "Held read from projB republished over projC.");
+
+            desk.Close();
+            closed = true;
+            Require(!desk.AgentPollingForQa, "Closed window polled agents.");
+            File.WriteAllText(Path.Combine(output, "agents-status.txt"),
+                "PASS: canonical hash, no-feed vs empty-feed, fresh/stale/terminal, rejected malicious/unknown inputs, 500px compact, 25 theme/layout combos, visibility polling gate, and held-read project switch fence.");
+        }
+        finally
+        {
+            MotionPolicy.TestEnabled = null;
+            if (!closed) desk.Close();
+        }
     }
 
     private static void CheckPartialData(Snapshot data, string preferences)

@@ -17,17 +17,26 @@ public partial class Desk : Window
     internal const string AgentPrompt = "Inspect this project and create or update docs/PROGRESS.md. List stable milestones with explicit Verified, In progress, or Planned status and cite a real test, log, or accepted review for each Verified item. Do not invent percentages or mark untested work Verified.";
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(20) };
     private readonly DispatcherTimer projectTimer = new() { Interval = TimeSpan.FromSeconds(2.5) };
+    private readonly DispatcherTimer agentTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     // The note metadata seen before the latest read, so a change during that read is read again.
-    private string? projectStamp;
-    private bool projectReading;
+    private string? projectStamp, agentStamp;
+    private bool projectReading, agentReading;
     private int projectFailures;
     private DateTime retryAfter = DateTime.MinValue;
 #if QA_RENDER
     internal Func<DateTime>? retryClockForQa;
+    internal Func<DateTime>? agentClockForQa;
+    internal string? agentsRootForQa;
+    internal Func<string, DateTime, Task<AgentFeedSnapshot>>? agentReaderForQa;
 #endif
     private DateTime RetryNow =>
 #if QA_RENDER
         retryClockForQa?.Invoke() ??
+#endif
+        DateTime.UtcNow;
+    private DateTime AgentNow =>
+#if QA_RENDER
+        agentClockForQa?.Invoke() ??
 #endif
         DateTime.UtcNow;
     private enum ReadState { Absent, Reading, Current, Stale, Unavailable }
@@ -37,9 +46,13 @@ public partial class Desk : Window
     internal Action<string>? SummaryWriterForQa;
 #endif
     private Snapshot? snapshot;
+    private AgentFeedSnapshot? agentSnapshot;
     private string? projectPath, ledgerPath;
     private long? lastStamp;
-    private int selected = -1, projectRequest, checksRequest;
+    private int selected = -1, projectRequest, checksRequest, agentsRequest, agentsExpandRequest, agentsRenderGeneration;
+    private string? pendingAgentFocusId;
+    private bool pendingAgentScrollFocus, hasPendingAgentViewState;
+    private double pendingAgentScrollOffset;
     private bool compact;
     private Brush BrushFor(string key) => (Brush)FindResource(key);
 
@@ -53,9 +66,10 @@ public partial class Desk : Window
         InitializeComponent();
         timer.Tick += async (_, _) => await CheckStamp();
         projectTimer.Tick += async (_, _) => await PollProjectIfVisible();
+        agentTimer.Tick += async (_, _) => await PollAgentsIfVisible();
         IsVisibleChanged +=(_, _) => { UpdateTimer(); if (!IsVisible) { StopThemeMotion(); StopLayoutMotion(); } };
         StateChanged += (_, _) => { UpdateTimer(); if (WindowState == WindowState.Minimized) { StopThemeMotion(); StopLayoutMotion(); } };
-        Closed += (_, _) => { timer.Stop(); projectTimer.Stop();DetachMotion(); projectRequest++; checksRequest++; };
+        Closed += (_, _) => { timer.Stop(); projectTimer.Stop(); agentTimer.Stop(); DetachMotion(); projectRequest++; checksRequest++; agentsRequest++; agentsRenderGeneration++; };
         ShowUnknown("Choose a project", "Select a local folder to read its recorded milestones from docs/PROGRESS.md.");
         InitializeSwitcher();
         AttachMotion();
@@ -370,8 +384,12 @@ public partial class Desk : Window
     private async Task OpenProject(string folder)
     {
         string nextProject = DataBridge.LocalPath(folder);
-        if (!string.Equals(projectPath, nextProject, StringComparison.OrdinalIgnoreCase))
+        bool switching = !string.Equals(projectPath, nextProject, StringComparison.OrdinalIgnoreCase);
+        if (switching)
+        {
             ResetChecks();
+            ResetAgentsForProjectSwitch();
+        }
         projectPath = nextProject;
         projectFailures = 0; retryAfter = DateTime.MinValue;
         selected = -1; snapshot = null;
@@ -379,6 +397,8 @@ public partial class Desk : Window
         Notice.Visibility = Visibility.Collapsed;
         UpdateTimer();
         await LoadProject();
+        if (AgentsPanel.Visibility == Visibility.Visible)
+            await LoadAgents(background: false);
     }
 
 #if QA_RENDER
@@ -396,6 +416,11 @@ public partial class Desk : Window
         return LoadProject();
     }
     internal bool ProjectPollingForQa => projectTimer.IsEnabled;
+    internal Task ToggleAgentsForQa(bool visible) => SetAgentsPanelVisible(visible);
+    internal Task CheckAgentsStampForQa() => CheckAgentStamp();
+    internal Task PollAgentsForQa() => PollAgentsIfVisible();
+    internal Task RefreshAgentsForQa() => LoadAgents(background: false, force: true);
+    internal bool AgentPollingForQa => agentTimer.IsEnabled;
 #endif
 
     private async void ChooseProject(object sender, RoutedEventArgs e)
@@ -412,6 +437,561 @@ public partial class Desk : Window
         projectFailures = 0; retryAfter = DateTime.MinValue;
         await LoadProject();
         if (ledgerPath is not null) await LoadChecks();
+        if (AgentsPanel.Visibility == Visibility.Visible) await LoadAgents(background: false, force: true);
+    }
+
+    private async void ToggleAgents(object sender, RoutedEventArgs e) =>
+        await SetAgentsPanelVisible(AgentsPanel.Visibility != Visibility.Visible);
+
+    private async void RefreshAgents(object sender, RoutedEventArgs e)
+    {
+        if (projectPath is null) { ShowAgentsNoProject(); return; }
+        await LoadAgents(background: false, force: true);
+    }
+
+    private async Task SetAgentsPanelVisible(bool visible)
+    {
+        AgentsPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (visible) AgentsControl.SetResourceReference(BackgroundProperty, "SelectionBrush");
+        else AgentsControl.ClearValue(BackgroundProperty);
+        System.Windows.Automation.AutomationProperties.SetName(AgentsControl, visible ? "Hide agents panel" : "Show agents panel");
+        if (!visible)
+        {
+            agentsExpandRequest++;
+            agentsRequest++;
+            agentReading = false;
+            ClearPendingAgentViewState();
+            AgentsRefreshControl.IsEnabled = true;
+            UpdateTimer();
+            return;
+        }
+        int expandToken = ++agentsExpandRequest;
+        UpdateTimer();
+        if (projectPath is null) ShowAgentsNoProject();
+        else await LoadAgents(background: false);
+        if (expandToken != agentsExpandRequest || AgentsPanel.Visibility != Visibility.Visible)
+            return;
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (expandToken == agentsExpandRequest && AgentsPanel.Visibility == Visibility.Visible)
+                BringAgentsPanelIntoView();
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void BringAgentsPanelIntoView()
+    {
+        if (AgentsPanel.Visibility != Visibility.Visible) return;
+        AgentsPanel.UpdateLayout();
+        if (AgentsPanel.ActualHeight <= 0) return;
+        if (AgentsDetails.Children.Count > 0 && AgentsDetails.Children[0] is FrameworkElement firstCard)
+        {
+            AgentsDetailScroll.ScrollToTop();
+            AgentsDetailScroll.UpdateLayout();
+            double targetBottom = AgentsPanel.ActualHeight;
+            if (Scroller.ViewportHeight > 0 && AgentsPanel.ActualHeight > Scroller.ViewportHeight)
+            {
+                var cardRect = firstCard.TransformToAncestor(AgentsPanel)
+                    .TransformBounds(new Rect(0, 0, firstCard.ActualWidth, firstCard.ActualHeight));
+                targetBottom = Math.Min(AgentsPanel.ActualHeight, Math.Max(0, cardRect.Bottom + 4));
+            }
+            AgentsPanel.BringIntoView(new Rect(0, 0, AgentsPanel.ActualWidth, targetBottom));
+        }
+        else
+        {
+            AgentsPanel.BringIntoView();
+        }
+    }
+
+    private void ClearPendingAgentViewState()
+    {
+        hasPendingAgentViewState = false;
+        pendingAgentFocusId = null;
+        pendingAgentScrollFocus = false;
+        pendingAgentScrollOffset = 0;
+    }
+
+    private void SetAgentsReadingState()
+    {
+        agentSnapshot = new AgentFeedSnapshot(
+            AgentFeedKind.Reading,
+            "",
+            "Reading local agent status metadata · no current claim.",
+            "",
+            Array.Empty<AgentStatusRecord>(),
+            Array.Empty<AgentFeedWarning>(),
+            AgentNow);
+        ClearAgentDetails();
+        AgentsSourceText.Text = "";
+        AgentsSourceText.Visibility = Visibility.Collapsed;
+        AgentsWarningText.Text = "";
+        AgentsWarningText.Visibility = Visibility.Collapsed;
+        AgentsText.Text = agentSnapshot.Summary;
+    }
+
+    private void ResetAgentsForProjectSwitch()
+    {
+        agentsExpandRequest++;
+        agentsRequest++;
+        agentStamp = null;
+        agentReading = false;
+        agentSnapshot = null;
+        ClearPendingAgentViewState();
+        AgentsRefreshControl.IsEnabled = true;
+        ClearAgentDetails();
+        AgentsSourceText.Text = "";
+        AgentsSourceText.Visibility = Visibility.Collapsed;
+        AgentsWarningText.Text = "";
+        AgentsWarningText.Visibility = Visibility.Collapsed;
+        AgentsText.Text = AgentsPanel.Visibility == Visibility.Visible
+            ? "Reading local agent status metadata · no current claim."
+            : "No project selected. Choose a local project folder to view its agent status feed.";
+    }
+
+    private void ShowAgentsNoProject()
+    {
+        agentsRequest++;
+        agentStamp = null;
+        agentSnapshot = null;
+        ClearPendingAgentViewState();
+        ClearAgentDetails();
+        AgentsSourceText.Text = "";
+        AgentsSourceText.Visibility = Visibility.Collapsed;
+        AgentsWarningText.Text = "";
+        AgentsWarningText.Visibility = Visibility.Collapsed;
+        AgentsText.Text = "No project selected. Choose a local project folder to view its agent status feed.";
+    }
+
+    private async Task LoadAgents(bool background = false, bool force = false)
+    {
+        string? path = projectPath;
+        if (path is null) { ShowAgentsNoProject(); return; }
+        if (AgentsPanel.Visibility != Visibility.Visible) return;
+        int request = ++agentsRequest;
+        agentReading = true;
+        if (!hasPendingAgentViewState && agentSnapshot is { Kind: AgentFeedKind.Loaded } && AgentsDetails.Children.Count > 0)
+        {
+            var focusedEl = FocusManager.GetFocusedElement(this) as FrameworkElement ?? Keyboard.FocusedElement as FrameworkElement;
+            string? focusedId = focusedEl is not null && AgentsDetails.IsAncestorOf(focusedEl) ? focusedEl.Tag as string : null;
+            bool scrollFocused = focusedId is null &&
+                (AgentsDetailScroll.IsKeyboardFocusWithin || ReferenceEquals(focusedEl, AgentsDetailScroll));
+            pendingAgentFocusId = focusedId;
+            pendingAgentScrollFocus = scrollFocused;
+            pendingAgentScrollOffset = AgentsDetailScroll.VerticalOffset;
+            hasPendingAgentViewState = true;
+        }
+        if (!background)
+            AgentsRefreshControl.IsEnabled = false;
+        SetAgentsReadingState();
+        try
+        {
+            DateTime nowUtc = AgentNow;
+#if QA_RENDER
+            string stamp = agentReaderForQa is null
+                ? AgentStatusStore.AgentFeedFingerprint(path, agentsRootForQa)
+                : "qa:" + nowUtc.Ticks;
+            var feed = agentReaderForQa is not null
+                ? await agentReaderForQa(path, nowUtc)
+                : await Task.Run(() => AgentStatusStore.ReadFeed(path, nowUtc, agentsRootForQa));
+#else
+            string stamp = AgentStatusStore.AgentFeedFingerprint(path);
+            var feed = await Task.Run(() => AgentStatusStore.ReadFeed(path, nowUtc));
+#endif
+            if (request != agentsRequest || !string.Equals(projectPath, path, StringComparison.Ordinal) ||
+                AgentsPanel.Visibility != Visibility.Visible)
+                return;
+            agentStamp = stamp;
+            RenderAgentFeed(feed);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException or ArgumentException)
+        {
+            if (request == agentsRequest && string.Equals(projectPath, path, StringComparison.Ordinal) &&
+                AgentsPanel.Visibility == Visibility.Visible)
+            {
+                ClearPendingAgentViewState();
+                agentStamp = null;
+                RenderAgentFeed(new AgentFeedSnapshot(
+                    AgentFeedKind.Unavailable,
+                    "",
+                    "Agent status unavailable.",
+                    ex.Message,
+                    Array.Empty<AgentStatusRecord>(),
+                    Array.Empty<AgentFeedWarning>(),
+                    AgentNow));
+            }
+        }
+        finally
+        {
+            if (request == agentsRequest)
+            {
+                agentReading = false;
+                AgentsRefreshControl.IsEnabled = true;
+            }
+        }
+    }
+
+    private async Task PollAgentsIfVisible()
+    {
+        if (IsVisible && WindowState != WindowState.Minimized && AgentsPanel.Visibility == Visibility.Visible)
+            await CheckAgentStamp();
+    }
+
+    private async Task CheckAgentStamp()
+    {
+        if (projectPath is null || agentReading || AgentsPanel.Visibility != Visibility.Visible) return;
+#if QA_RENDER
+        if (agentReaderForQa is not null)
+        {
+            await LoadAgents(background: true);
+            return;
+        }
+        string stamp = AgentStatusStore.AgentFeedFingerprint(projectPath, agentsRootForQa);
+#else
+        string stamp = AgentStatusStore.AgentFeedFingerprint(projectPath);
+#endif
+        if (stamp != agentStamp)
+        {
+            await LoadAgents(background: true);
+            return;
+        }
+        if (agentSnapshot is { Kind: AgentFeedKind.Loaded } current)
+        {
+            var reevaluated = AgentStatusStore.ReevaluateFreshness(current, AgentNow);
+            if (NeedsAgentUiRefresh(current, reevaluated))
+                RenderAgentFeed(reevaluated);
+        }
+    }
+
+    private static bool NeedsAgentUiRefresh(AgentFeedSnapshot? previous, AgentFeedSnapshot next)
+    {
+        if (previous is null) return true;
+        if (previous.Kind != next.Kind || previous.Summary != next.Summary || previous.Detail != next.Detail)
+            return true;
+        if (!previous.Warnings.SequenceEqual(next.Warnings))
+            return true;
+        if (previous.Records.Length != next.Records.Length)
+            return true;
+        for (int i = 0; i < previous.Records.Length; i++)
+        {
+            var a = previous.Records[i];
+            var b = next.Records[i];
+            if (a != b) return true;
+            if (AgentStatusStore.DisplayFreshnessLine(a, previous.EvaluatedAtUtc) !=
+                AgentStatusStore.DisplayFreshnessLine(b, next.EvaluatedAtUtc))
+                return true;
+        }
+        return false;
+    }
+
+    private void RenderAgentFeed(AgentFeedSnapshot feed)
+    {
+        if (!NeedsAgentUiRefresh(agentSnapshot, feed))
+        {
+            ClearPendingAgentViewState();
+            agentSnapshot = feed;
+            return;
+        }
+
+        string? focusedAgentId;
+        bool scrollFocused;
+        double scrollOffset;
+        if (hasPendingAgentViewState)
+        {
+            focusedAgentId = pendingAgentFocusId;
+            scrollFocused = pendingAgentScrollFocus;
+            scrollOffset = pendingAgentScrollOffset;
+            ClearPendingAgentViewState();
+        }
+        else
+        {
+            var focusedEl = FocusManager.GetFocusedElement(this) as FrameworkElement ?? Keyboard.FocusedElement as FrameworkElement;
+            focusedAgentId = focusedEl is not null && AgentsDetails.IsAncestorOf(focusedEl) ? focusedEl.Tag as string : null;
+            scrollFocused = IsAgentScrollFocused(focusedEl, focusedAgentId);
+            scrollOffset = AgentsDetailScroll.VerticalOffset;
+        }
+
+        agentSnapshot = feed;
+        AgentsText.Text = feed.Summary;
+        AgentsSourceText.Text = feed.Detail;
+        AgentsSourceText.Visibility = string.IsNullOrWhiteSpace(feed.Detail) ? Visibility.Collapsed : Visibility.Visible;
+
+        if (feed.Warnings.Length > 0 && feed.Kind == AgentFeedKind.Loaded)
+        {
+            AgentsWarningText.Text = feed.Warnings.Length == 1
+                ? $"Ignored malformed status file ({feed.Warnings[0].FileName}: {feed.Warnings[0].Reason})."
+                : $"Ignored {feed.Warnings.Length} malformed status files (first: {feed.Warnings[0].FileName}: {feed.Warnings[0].Reason}).";
+            AgentsWarningText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            AgentsWarningText.Text = "";
+            AgentsWarningText.Visibility = Visibility.Collapsed;
+        }
+
+        if (feed.Records.Length == 0)
+        {
+            ClearAgentDetails();
+            return;
+        }
+
+        int renderGeneration = ++agentsRenderGeneration;
+        AgentsDetails.Children.Clear();
+        Button? focusTarget = null;
+        foreach (var record in feed.Records)
+        {
+            var rowButton = BuildAgentRow(record, feed.EvaluatedAtUtc);
+            if (focusedAgentId is not null && string.Equals(record.AgentId, focusedAgentId, StringComparison.Ordinal))
+                focusTarget = rowButton;
+            AgentsDetails.Children.Add(rowButton);
+        }
+        AgentsDetailScroll.Visibility = Visibility.Visible;
+        AgentsDetailScroll.ScrollToVerticalOffset(scrollOffset);
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (renderGeneration == agentsRenderGeneration &&
+                AgentsPanel.Visibility == Visibility.Visible &&
+                AgentsDetailScroll.Visibility == Visibility.Visible)
+                AgentsDetailScroll.ScrollToVerticalOffset(scrollOffset);
+        }));
+
+        bool canRestoreFocus = CanRestoreAgentFocus();
+        if (canRestoreFocus && focusTarget is not null)
+        {
+            FocusManager.SetFocusedElement(this, focusTarget);
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (renderGeneration == agentsRenderGeneration &&
+                    AgentsPanel.Visibility == Visibility.Visible &&
+                    AgentsDetails.Children.Contains(focusTarget) &&
+                    CanRestoreAgentFocus(allowTarget: focusTarget))
+                {
+                    FocusManager.SetFocusedElement(this, focusTarget);
+                    focusTarget.Focus();
+                }
+            }));
+        }
+        else if (canRestoreFocus && scrollFocused)
+        {
+            FocusManager.SetFocusedElement(this, AgentsDetailScroll);
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (renderGeneration == agentsRenderGeneration &&
+                    AgentsPanel.Visibility == Visibility.Visible &&
+                    AgentsDetailScroll.Visibility == Visibility.Visible &&
+                    CanRestoreAgentFocus(allowTarget: AgentsDetailScroll))
+                {
+                    FocusManager.SetFocusedElement(this, AgentsDetailScroll);
+                    AgentsDetailScroll.Focus();
+                }
+            }));
+        }
+    }
+
+    private bool IsAgentScrollFocused(FrameworkElement? focusedEl, string? focusedAgentId) =>
+        focusedAgentId is null &&
+        (AgentsDetailScroll.IsKeyboardFocusWithin || ReferenceEquals(focusedEl, AgentsDetailScroll));
+
+    private bool CanRestoreAgentFocus(FrameworkElement? allowTarget = null)
+    {
+        var currentObj = FocusManager.GetFocusedElement(this);
+        if (currentObj is null) return true;
+        if (allowTarget is not null && ReferenceEquals(currentObj, allowTarget)) return true;
+        if (ReferenceEquals(currentObj, this) || ReferenceEquals(currentObj, Scroller) || ReferenceEquals(currentObj, AgentsDetailScroll))
+            return true;
+        if (currentObj is Visual visual)
+            return !IsAncestorOf(visual);
+        return false;
+    }
+
+    private Button BuildAgentRow(AgentStatusRecord record, DateTime nowUtc)
+    {
+        string badgeText = AgentStatusStore.DisplayStateBadge(record);
+        string freshnessLine = AgentStatusStore.DisplayFreshnessLine(record, nowUtc);
+        string providerModel = string.IsNullOrWhiteSpace(record.Model)
+            ? record.Provider
+            : $"{record.Provider} · {record.Model}";
+
+        var card = new Border
+        {
+            Padding = new Thickness(10, 7, 10, 7),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6)
+        };
+        card.SetResourceReference(Border.BackgroundProperty, record.IsStale ? "CanvasBrush" : "SelectionBrush");
+        card.SetResourceReference(Border.BorderBrushProperty, record.IsStale || record.State == AgentState.Failed ? "EdgeBrush" : "RuleBrush");
+
+        var content = new StackPanel();
+        var header = new Grid();
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var left = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        left.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        left.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var indicator = MakeAgentStateIndicator(record);
+        left.Children.Add(indicator);
+        var nameBlock = new TextBlock
+        {
+            Text = record.AgentName,
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(7, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        nameBlock.SetResourceReference(TextBlock.ForegroundProperty, record.IsStale ? "SecondaryBrush" : "PrimaryBrush");
+        Grid.SetColumn(nameBlock, 1);
+        left.Children.Add(nameBlock);
+        header.Children.Add(left);
+
+        var badgeBorder = new Border
+        {
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(6, 2, 6, 2),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0)
+        };
+        badgeBorder.SetResourceReference(Border.BackgroundProperty, "ChromeBrush");
+        bool freshRunningOrTesting = !record.IsStale && record.State is AgentState.Running or AgentState.Testing;
+        bool freshWaiting = !record.IsStale && record.State == AgentState.Waiting;
+        badgeBorder.SetResourceReference(Border.BorderBrushProperty,
+            freshRunningOrTesting ? "ProgressBrush" : freshWaiting ? "FocusBrush" : "EdgeBrush");
+
+        var badgeLabel = new TextBlock
+        {
+            Text = badgeText,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold
+        };
+        badgeLabel.SetResourceReference(TextBlock.ForegroundProperty,
+            freshRunningOrTesting ? "ProgressBrush" :
+            !record.IsStale && record.State is AgentState.Waiting or AgentState.Complete or AgentState.Failed ? "PrimaryBrush" :
+            "SecondaryBrush");
+        badgeBorder.Child = badgeLabel;
+        Grid.SetColumn(badgeBorder, 1);
+        header.Children.Add(badgeBorder);
+        content.Children.Add(header);
+
+        var taskBlock = new TextBlock
+        {
+            Text = record.Task,
+            FontSize = 13,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 0)
+        };
+        taskBlock.SetResourceReference(TextBlock.ForegroundProperty, record.IsStale ? "SecondaryBrush" : "PrimaryBrush");
+        content.Children.Add(taskBlock);
+
+        var providerBlock = new TextBlock
+        {
+            Text = providerModel,
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 0)
+        };
+        providerBlock.SetResourceReference(TextBlock.ForegroundProperty, "SecondaryBrush");
+        content.Children.Add(providerBlock);
+
+        var timeBlock = new TextBlock
+        {
+            Text = freshnessLine,
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 0)
+        };
+        timeBlock.SetResourceReference(TextBlock.ForegroundProperty, "SecondaryBrush");
+        content.Children.Add(timeBlock);
+
+        card.Child = content;
+        var button = new Button
+        {
+            Style = (Style)FindResource("RowAction"),
+            Content = card,
+            Tag = record.AgentId,
+            Margin = new Thickness(0, 0, 0, 5),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
+        };
+        System.Windows.Automation.AutomationProperties.SetName(button,
+            $"{record.AgentName}, {badgeText}, {providerModel}, task {record.Task}, {freshnessLine}");
+        return button;
+    }
+
+    private static FrameworkElement MakeAgentStateIndicator(AgentStatusRecord record)
+    {
+        var canvas = new Canvas { Width = 12, Height = 12, VerticalAlignment = VerticalAlignment.Center };
+        var ring = new Ellipse { Width = 11, Height = 11, StrokeThickness = 1.25 };
+        if (record.IsStale)
+        {
+            ring.Fill = Brushes.Transparent;
+            ring.SetResourceReference(Ellipse.StrokeProperty, "SecondaryBrush");
+            canvas.Children.Add(ring);
+            return canvas;
+        }
+        switch (record.State)
+        {
+            case AgentState.Running:
+            case AgentState.Testing:
+                ring.SetResourceReference(Ellipse.FillProperty, "ProgressBrush");
+                ring.SetResourceReference(Ellipse.StrokeProperty, "ProgressBrush");
+                canvas.Children.Add(ring);
+                break;
+            case AgentState.Waiting:
+                ring.Fill = Brushes.Transparent;
+                ring.SetResourceReference(Ellipse.StrokeProperty, "FocusBrush");
+                canvas.Children.Add(ring);
+                var dot = new Ellipse { Width = 5, Height = 5 };
+                dot.SetResourceReference(Ellipse.FillProperty, "FocusBrush");
+                Canvas.SetLeft(dot, 3);
+                Canvas.SetTop(dot, 3);
+                canvas.Children.Add(dot);
+                break;
+            case AgentState.Complete:
+                ring.SetResourceReference(Ellipse.FillProperty, "SecondaryBrush");
+                ring.SetResourceReference(Ellipse.StrokeProperty, "SecondaryBrush");
+                canvas.Children.Add(ring);
+                var check = new ShapePath
+                {
+                    Data = Geometry.Parse("M 0,3 L 2,5 6,0"),
+                    StrokeThickness = 1.3,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round
+                };
+                check.SetResourceReference(ShapePath.StrokeProperty, "CanvasBrush");
+                Canvas.SetLeft(check, 2.5);
+                Canvas.SetTop(check, 3);
+                canvas.Children.Add(check);
+                break;
+            case AgentState.Failed:
+                ring.Fill = Brushes.Transparent;
+                ring.SetResourceReference(Ellipse.StrokeProperty, "PrimaryBrush");
+                canvas.Children.Add(ring);
+                var cross = new ShapePath
+                {
+                    Data = Geometry.Parse("M 0,0 L 4,4 M 4,0 L 0,4"),
+                    StrokeThickness = 1.3,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round
+                };
+                cross.SetResourceReference(ShapePath.StrokeProperty, "PrimaryBrush");
+                Canvas.SetLeft(cross, 3.5);
+                Canvas.SetTop(cross, 3.5);
+                canvas.Children.Add(cross);
+                break;
+            default: // Queued
+                ring.Fill = Brushes.Transparent;
+                ring.SetResourceReference(Ellipse.StrokeProperty, "SecondaryBrush");
+                canvas.Children.Add(ring);
+                break;
+        }
+        return canvas;
+    }
+
+    private void ClearAgentDetails()
+    {
+        agentsRenderGeneration++;
+        AgentsDetails.Children.Clear();
+        AgentsDetailScroll.ScrollToTop();
+        AgentsDetailScroll.Visibility = Visibility.Collapsed;
     }
 
     private void ToggleChecks(object sender, RoutedEventArgs e)
@@ -614,6 +1194,8 @@ public partial class Desk : Window
         else timer.Stop();
         if (projectPath is not null && showing) projectTimer.Start();
         else projectTimer.Stop();
+        if (projectPath is not null && showing && AgentsPanel.Visibility == Visibility.Visible) agentTimer.Start();
+        else agentTimer.Stop();
     }
 
     private void WindowSizeChanged(object sender, SizeChangedEventArgs e)
