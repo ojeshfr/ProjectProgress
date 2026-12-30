@@ -551,14 +551,21 @@ internal static class AgentStatusStore
             var seenProps = new HashSet<string>(StringComparer.Ordinal);
             foreach (var prop in root.EnumerateObject())
             {
-                if (++propCount > 16 || !AllowedJsonProperties.Contains(prop.Name))
+                string propertyName;
+                try { propertyName = prop.Name; }
+                catch (InvalidOperationException)
                 {
-                    error = $"Unexpected property '{prop.Name}'.";
+                    error = "Malformed Unicode in property name.";
                     return false;
                 }
-                if (!seenProps.Add(prop.Name))
+                if (++propCount > 16 || !AllowedJsonProperties.Contains(propertyName))
                 {
-                    error = $"Duplicate property '{prop.Name}'.";
+                    error = $"Unexpected property '{propertyName}'.";
+                    return false;
+                }
+                if (!seenProps.Add(propertyName))
+                {
+                    error = $"Duplicate property '{propertyName}'.";
                     return false;
                 }
             }
@@ -674,7 +681,13 @@ internal static class AgentStatusStore
             error = $"Missing or non-string '{propertyName}'.";
             return false;
         }
-        string raw = element.GetString()!;
+        string raw;
+        try { raw = element.GetString()!; }
+        catch (InvalidOperationException)
+        {
+            error = $"Malformed Unicode in '{propertyName}'.";
+            return false;
+        }
         if (raw.Length > maxLength || (!allowWhitespaceOnly && string.IsNullOrWhiteSpace(raw)) || HasControlChars(raw))
         {
             error = $"Invalid or oversized '{propertyName}'.";
@@ -700,7 +713,13 @@ internal static class AgentStatusStore
             error = $"Non-string '{propertyName}'.";
             return false;
         }
-        string raw = element.GetString()!;
+        string raw;
+        try { raw = element.GetString()!; }
+        catch (InvalidOperationException)
+        {
+            error = $"Malformed Unicode in '{propertyName}'.";
+            return false;
+        }
         if (raw.Length > maxLength || HasControlChars(raw))
         {
             error = $"Invalid or oversized '{propertyName}'.";

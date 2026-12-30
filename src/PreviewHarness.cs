@@ -1207,6 +1207,41 @@ internal static class PreviewHarness
                 MakeJson(projA, hashA, "w-wait", "Agy Session", "antigravity", "gemini-3", "Review patch", "waiting", "2026-12-29T15:29:00Z", "agy-session", "input"));
             await desk.CheckAgentsStampForQa();
             Require(agentsDetails.Children.Count == 2, "Clean restore failed.");
+            string badName = Path.Combine(feedA, "bad-unicode-name.json");
+            string badValue = Path.Combine(feedA, "bad-unicode-value.json");
+            string badDetail = Path.Combine(feedA, "bad-unicode-detail.json");
+            File.WriteAllText(badName,
+                MakeJson(projA, hashA, "bad-unicode-name", "Rejected Name", "agy", "m", "Task",
+                    "running", "2026-12-29T15:29:00Z").Replace("\"task\":", "\"\\uDC00\":", StringComparison.Ordinal));
+            File.WriteAllText(badValue,
+                MakeJson(projA, hashA, "bad-unicode-value", "Rejected Value", "agy", "m", "UNICODE_SENTINEL",
+                    "running", "2026-12-29T15:29:00Z").Replace("UNICODE_SENTINEL", "\\uD800", StringComparison.Ordinal));
+            File.WriteAllText(badDetail,
+                MakeJson(projA, hashA, "bad-unicode-detail", "Rejected Detail", "agy", "m", "Task",
+                    "waiting", "2026-12-29T15:29:00Z", stateDetail: "UNICODE_SENTINEL").Replace("UNICODE_SENTINEL", "\\uDC00", StringComparison.Ordinal));
+            try
+            {
+                var mixed = AgentStatusStore.ReadFeed(projA, now, agentsRoot);
+                Require(mixed.Kind == AgentFeedKind.Loaded &&
+                        mixed.Records.Select(r => r.AgentId).OrderBy(id => id, StringComparer.Ordinal)
+                            .SequenceEqual(new[] { "w-run", "w-wait" }), "Malformed Unicode suppressed valid siblings.");
+                Require(mixed.Warnings.Length == 3 &&
+                        mixed.Warnings.All(w => w.Reason.StartsWith("Malformed Unicode", StringComparison.Ordinal)),
+                    "Malformed Unicode rejection did not isolate all three bad records.");
+                await desk.CheckAgentsStampForQa();
+                Require(agentsDetails.Children.Count == 2 && agentsText.Text.Contains("1 running") &&
+                        agentsText.Text.Contains("1 waiting") && agentsWarning.Visibility == Visibility.Visible,
+                    "Native roster was incorrect after malformed Unicode.");
+                Require(!AgentDetailText(desk).Contains("Rejected"), "Rejected Unicode record was displayed.");
+            }
+            finally
+            {
+                File.Delete(badName); File.Delete(badValue); File.Delete(badDetail);
+            }
+            await desk.CheckAgentsStampForQa();
+            Require(agentsDetails.Children.Count == 2 && agentsWarning.Visibility != Visibility.Visible,
+                "Native roster did not recover after Unicode rejection.");
+
 
             // Compact 500px and 25 theme/layout combinations.
             Capture(desk);
