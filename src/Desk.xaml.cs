@@ -26,6 +26,7 @@ public partial class Desk : Window
 #if QA_RENDER
     internal Func<DateTime>? retryClockForQa;
     internal Func<DateTime>? agentClockForQa;
+    internal int AgentFileReadsForQa { get; private set; }
     internal string? agentsRootForQa;
     internal Func<string, DateTime, Task<AgentFeedSnapshot>>? agentReaderForQa;
 #endif
@@ -586,6 +587,7 @@ public partial class Desk : Window
         {
             DateTime nowUtc = AgentNow;
 #if QA_RENDER
+            if (agentReaderForQa is null) AgentFileReadsForQa++;
             string stamp = agentReaderForQa is null
                 ? AgentStatusStore.AgentFeedFingerprint(path, agentsRootForQa)
                 : "qa:" + nowUtc.Ticks;
@@ -648,7 +650,8 @@ public partial class Desk : Window
 #else
         string stamp = AgentStatusStore.AgentFeedFingerprint(projectPath);
 #endif
-        if (stamp != agentStamp)
+        if (stamp != agentStamp ||
+            agentSnapshot?.Warnings.Any(w => w.Reason == "Future observedAt timestamp rejected.") == true)
         {
             await LoadAgents(background: true);
             return;

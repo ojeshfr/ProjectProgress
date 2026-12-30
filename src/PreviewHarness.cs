@@ -34,6 +34,7 @@ internal static class PreviewHarness
         await CheckProjectPolling(output);
         await CheckReadStateRace(output);
         await CheckAgentStatus(output);
+        await CheckFutureAgentObservation(output);
         var desk = new Desk(ViewSettings.Default, preferences);
         desk.SetSnapshot(data); desk.SelectRow(3);
         Save(Capture(desk), Path.Combine(output, "provenance.png"));
@@ -925,6 +926,84 @@ internal static class PreviewHarness
                 "old-gen checks failure replaced newer Current state.");
         }
         finally { desk.Close(); }
+    }
+
+
+    private static async Task CheckFutureAgentObservation(string output)
+    {
+        static void Require(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException(message);
+        }
+
+        string root = Path.Combine(output, "future-feed-" + Guid.NewGuid().ToString("N"));
+        string project = Path.Combine(root, "project");
+        string agents = Path.Combine(root, "agents");
+        Directory.CreateDirectory(project);
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(project, "PROGRESS.md"), "- [ ] Synthetic\n");
+
+        DateTime now = new(2026, 12, 29, 15, 30, 0, DateTimeKind.Utc);
+        DateTime observed = now.AddMinutes(1);
+        string feed = AgentStatusStore.ResolveFeedDirectory(project, agents);
+        Directory.CreateDirectory(feed);
+        string hash = AgentStatusStore.ComputeProjectHash(
+            AgentStatusStore.CanonicalProjectPath(project));
+
+        string path = Path.Combine(feed, "worker.json");
+        string Json(DateTime timestamp) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1, projectPath = project, projectHash = hash,
+            agentId = "worker", agentName = "Synthetic Worker",
+            provider = "qa", model = "", task = "Synthetic test",
+            state = "running",
+            observedAt = timestamp.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+            source = "qa"
+        });
+
+        File.WriteAllText(path, Json(observed));
+        var desk = new Desk(ViewSettings.Default, Path.Combine(root, "preferences.json"))
+        {
+            agentsRootForQa = agents,
+            agentClockForQa = () => now
+        };
+
+        try
+        {
+            await desk.OpenProjectForQa(project, DataBridge.SnapshotAsync);
+            await desk.ToggleAgentsForQa(true);
+            var summary = (TextBlock)desk.FindName("AgentsText");
+            string stamp = AgentStatusStore.AgentFeedFingerprint(project, agents);
+            Require(!summary.Text.Contains("1 running"), "Future record accepted early.");
+
+            int reads = desk.AgentFileReadsForQa;
+            await desk.CheckAgentsStampForQa();
+            Require(desk.AgentFileReadsForQa == reads + 1, "Future retry missing.");
+
+            now = observed.AddSeconds(-30);
+            await desk.CheckAgentsStampForQa();
+            Require(AgentStatusStore.AgentFeedFingerprint(project, agents) == stamp,
+                "Fixture fingerprint changed.");
+            Require(summary.Text.Contains("1 running"), "Unchanged future record did not recover.");
+
+            reads = desk.AgentFileReadsForQa;
+            await desk.CheckAgentsStampForQa();
+            await desk.CheckAgentsStampForQa();
+            Require(desk.AgentFileReadsForQa == reads, "Accepted feed reread unnecessarily.");
+
+            File.WriteAllText(path, Json(now.AddDays(1)));
+            await desk.CheckAgentsStampForQa();
+            reads = desk.AgentFileReadsForQa;
+            for (int i = 0; i < 3; i++)
+                await desk.CheckAgentsStampForQa();
+            Require(desk.AgentFileReadsForQa == reads + 3, "Future retries exceeded one per poll.");
+            Require(!summary.Text.Contains("1 running"), "Far-future record accepted.");
+        }
+        finally
+        {
+            await desk.ToggleAgentsForQa(false);
+            desk.Close();
+        }
     }
 
     private static async Task CheckAgentStatus(string output)
