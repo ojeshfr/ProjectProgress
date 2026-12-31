@@ -16,3 +16,12 @@
 .evidence-body{margin:2px 0 8px 45px;padding:9px 12px 11px;background:#e7ece2;border:1px solid #bbc7b7;border-radius:7px;font-size:.72rem}.evidence-body p{margin:0 0 9px}.evidence-body .proof-note{margin:5px 0 0;color:#465445}.evidence-line{display:flex;justify-content:space-between;gap:9px;border-top:1px solid #b7c4b4;padding-top:7px}
 @media (max-width:490px){.intro{padding-bottom:0}.hero{gap:23px}.stage{padding-bottom:12px}.evidence{margin-top:13px}.evidence-body{margin-left:0}}
 @media (prefers-reduced-motion:reduce){.chevron{transition:none}}
+/* Release integrity disclosure */
+.verify{margin-top:10px;min-width:0;color:#29372b}
+.verify summary{display:list-item;cursor:pointer;min-height:44px;padding:10px 4px;font-size:1rem;font-weight:600;border-radius:6px}
+.verify summary:focus-visible{outline:2px solid #365761;outline-offset:3px}
+.verify-body{min-width:0;padding:12px 14px;background:#e9ede3;border:1px solid #bbc7b7;border-radius:8px;font-size:1rem}
+.verify-body p{margin:0 0 8px}
+.verify-body p:not(:first-child){margin-top:12px}
+.verify-body p:last-child{margin-bottom:0}
+.verify-body code{display:block;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;font: .94rem/1.5 Consolas,"Courier New",monospace;color:#263026}

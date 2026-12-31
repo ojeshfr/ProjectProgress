@@ -18,6 +18,17 @@
 <p class="lede">Point ProjectProgress at a folder. See what’s verified, what’s underway, and what still needs a first step.</p>
 <div class="actions"><a id="download" class="button" aria-describedby="download-requirements" href="https://github.com/ojeshfr/ProjectProgress/releases/download/v1.0.1/ProjectProgress-Flux-v1.0.1-windows-x64.zip">Download for Windows x64 <span aria-hidden="true">↓</span></a><a class="button secondary" href="#how">See how it works <span aria-hidden="true">↓</span></a></div>
 <p class="proof-note" id="download-requirements">Requires .NET 8 Windows Desktop Runtime.</p>
+<details class="verify">
+<summary>Verify the release download</summary>
+<div class="verify-body">
+<p>Release v1.0.1 · 218,011 bytes</p>
+<p>SHA-256</p>
+<code>dcd942d19525461f3397fcbffec6b1e6e482fe59de390c918f8f9ec24e2da171</code>
+<p>In PowerShell, open the directory containing the downloaded ZIP and run</p>
+<code>Get-FileHash -Algorithm SHA256 -LiteralPath '.\ProjectProgress-Flux-v1.0.1-windows-x64.zip' | Select-Object -ExpandProperty Hash</code>
+<p>Compare the result with the SHA-256 above. A match confirms file integrity against this value. It does not establish publisher trust or code signing.</p>
+</div>
+</details>
 </div>
 <figure class="stage" aria-labelledby="demo-caption">
 <div class="app">
