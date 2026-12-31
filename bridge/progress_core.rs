@@ -91,6 +91,31 @@ fn fence(l:&str)->Option<(char,usize,&str)>{
  (n>=3).then_some((c,n,rest.trim()))
 }
 fn separator(l:&str)->bool{l.starts_with('|')&&l.contains('-')&&l.chars().all(|c|matches!(c,'|'|'-'|':'|' '|'\t'))}
+// Tracks unclosed HTML comments while ignoring matched inline backtick spans.
+fn comment_open(mut rest:&str,mut open:bool)->bool{
+ while !rest.is_empty(){
+  if open{
+   let Some(end)=rest.find("-->") else{return true};
+   rest=&rest[end+3..];open=false;
+  }else if let Some(pos)=rest.bytes().position(|b|b==b'`'||b==b'<'){
+   let tail=&rest[pos..];
+   if tail.starts_with("<!--"){rest=tail;open=true}
+   else if tail.starts_with('`'){
+    let n=tail.bytes().take_while(|&b|b==b'`').count();
+    let after=&tail[n..];
+    let mut i=0;
+    rest=loop{
+     let Some(rel)=after[i..].find('`')else{break after};
+     let j=i+rel;
+     let m=after[j..].bytes().take_while(|&b|b==b'`').count();
+     if m==n{break &after[j+m..]}
+     i=j+m;
+    };
+   }else{rest=&tail[1..]}
+  }else{return false}
+ }
+ open
+}
 fn parse(raw:&str)->Vec<Milestone>{
  const STATES:&[&str]=&["verified locally","verified","implemented","tested","complete","completed","done","in progress","blocked","not started","deferred","pending","open","todo","planned","failed","rolled back","reverted"];
  let mut out=vec![];
@@ -106,17 +131,13 @@ fn parse(raw:&str)->Vec<Milestone>{
  }
  if comment||l.starts_with("<!--"){
   table=false;status_table=false;
-  let mut rest=l;
-  comment=loop{
-   let Some(end)=rest.find("-->") else {break true};
-   rest=rest[end+3..].trim_start();
-   if !rest.starts_with("<!--"){break false}
-  };
+  comment=comment_open(l,comment);
   continue
  }
  if let Some((c,n,info))=fence(l){
   if c=='~'||!info.contains('`'){code=Some((c,n));table=false;status_table=false;continue}
  }
+ comment=comment_open(l,false);
  if !l.starts_with('|'){
   table=false;status_table=false;
   if let Some((mark,v))=task(l){
@@ -153,6 +174,15 @@ fn parse(raw:&str)->Vec<Milestone>{
   assert_eq!(credit("<!--\n```\n- [x] hidden\n-->\n- [x] visible\n```\n<!--\n```\n- [ ] visible\n"),vec![true,false]);
   assert_eq!(credit("| Milestone | Status | Date |\n| --- | --- | --- |\n| M1 First | Done | d |\n<!-- break table -->\n| M2 Orphan | CustomUnfamiliarStatus | d |\n<!-- new status table -->\n| Milestone | Status | Date |\n| --- | --- | --- |\n| M3 Second | CustomUnfamiliarStatus | d |"),vec![true,false]);
   assert_eq!(credit("- [x] Visible <!-- note -->\n- [ ] Also visible"),vec![true,false]);
+ }
+ #[test]fn inline_comments_hide_continuations(){
+  assert_eq!(credit("- [ ] Visible <!-- start\n- [x] Hidden\n-->\n- [ ] End"),vec![false,false]);
+  assert_eq!(credit("- [ ] Visible <!-- a --> text <!-- b\n- [x] Hidden\n-->\n- [ ] End"),vec![false,false]);
+  assert_eq!(credit("<!-- start\n- [x] Hidden\n--> text <!-- second\n- [x] Hidden again\n-->\n- [ ] End"),vec![false]);
+  assert_eq!(credit("- [ ] Document `<!--` marker\n- [ ] Double `` `<!--` `` marker\n- [x] Still visible"),vec![false,false,true]);
+  assert_eq!(credit("- [ ] Stray ` <!-- start\n- [x] Hidden\n-->\n- [ ] End"),vec![false,false]);
+  assert_eq!(credit("```md <!-- start\n- [x] Inside fence\n```\n- [ ] Outside fence"),vec![false]);
+  assert_eq!(credit("- [ ] Visible <!-- unclosed to EOF\n- [x] Hidden"),vec![false]);
  }
  #[test]fn malformed_utf8_priority_is_not_credit(){
   let dir=std::env::current_dir().unwrap().join(format!("utf8-source-{}",std::process::id()));
