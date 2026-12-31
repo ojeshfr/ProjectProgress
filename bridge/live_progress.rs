@@ -66,10 +66,16 @@ fn utc(s:&str)->bool{
  let max_day=match n(5){1|3|5|7|8|10|12=>31,4|6|9|11=>30,2=>if leap{29}else{28},_=>0};
  (1..=max_day).contains(&n(8))&&n(11)<24&&n(14)<60&&n(17)<60
 }
+fn windows_reserved(seg:&str)->bool{
+ let stem=seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+ let b=stem.as_bytes();
+ b.eq_ignore_ascii_case(b"CON")||b.eq_ignore_ascii_case(b"PRN")||b.eq_ignore_ascii_case(b"AUX")||b.eq_ignore_ascii_case(b"NUL")
+  ||(b.len()==4&&(b[..3].eq_ignore_ascii_case(b"COM")||b[..3].eq_ignore_ascii_case(b"LPT"))&&matches!(b[3],b'1'..=b'9'))
+}
 fn evidence(s:&str)->bool{
  !s.is_empty()&&s.len()<=300 && !s.starts_with('/') && !s.starts_with('\\')
  && !s.contains([':', '\\','?','#'])
- && s.split('/').all(|x| !x.is_empty()&&x!="."&&x!=".."&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b"._ -".contains(&b)))
+ && s.split('/').all(|x| !x.trim().is_empty()&&x!="."&&x!=".."&&!x.ends_with(['.',' '])&&x.bytes().all(|b|b.is_ascii_alphanumeric()||b"._ -".contains(&b))&&!windows_reserved(x))
 }
 pub fn parse(raw:&str)->Result<LiveSnapshot,String>{
  if raw.len() as u64>MAX{return Err("Checkpoint ledger is too large.".into())}
@@ -136,5 +142,17 @@ pub fn parse(raw:&str)->Result<LiveSnapshot,String>{
   fs::write(&path,format!("{HEAD}a\tM4\tFirst\tverified\ta.log\t2026-12-16T10:59:01Z\n")).unwrap();
   assert_eq!(r.refresh(&path).unwrap().unwrap().verified_count(),1);
   fs::remove_file(path).unwrap();fs::remove_dir(dir).unwrap();
+ }
+ #[test]fn windows_unsafe_evidence_is_not_credit(){
+  for e in ["report.log.","sub./report.log","...","report.log ","sub /report.log",".. /proof.log"," ",".cache/   /report.log","CON","con","PRN","AUX","NUL","COM1","com9","LPT1","lpt9","NUL.txt","con.log","aux.tar.gz","COM1.bin","LPT9.log","CON .txt","NUL   .log","CON/report.log","sub/NUL/report.log"]{
+   let s=parse(&format!("{HEAD}a\tM4\tExample\tverified\t{e}\t2026-12-16T10:59:01Z\n")).unwrap();
+   assert_eq!(s.verified_count(),0,"{e:?}"); assert_eq!(s.checks[0].status,CheckState::Planned);assert!(s.checks[0].evidence.is_empty());assert!(s.checks[0].verified_at.is_empty());
+  }
+ }
+ #[test]fn valid_windows_safe_evidence_is_credit(){
+  for e in [".cache/sub-folder/report name.log","console.log","config.json","null.log","com10.log","lpt10.log","con_1.log","aux-report.log","my con.log",".con"]{
+   let s=parse(&format!("{HEAD}a\tM4\tExample\tverified\t{e}\t2026-12-16T10:59:01Z\n")).unwrap();
+   assert_eq!(s.verified_count(),1,"{e:?}");assert_eq!(s.checks[0].evidence,e);
+  }
  }
 }
