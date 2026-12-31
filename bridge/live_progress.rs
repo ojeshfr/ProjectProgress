@@ -60,8 +60,11 @@ fn utc(s:&str)->bool{
   if let Some(w)=match i{4|7=>Some(b'-'),10=>Some(b'T'),13|16=>Some(b':'),19=>Some(b'Z'),_=>None}{if *c!=w{return false}}
   else if !c.is_ascii_digit(){return false}
  }
- let n=|i:usize| (b[i]-b'0')*10+b[i+1]-b'0';
- (1..=12).contains(&n(5))&&(1..=31).contains(&n(8))&&n(11)<24&&n(14)<60&&n(17)<60
+ let n=|i:usize| u16::from(b[i]-b'0')*10+u16::from(b[i+1]-b'0');
+ let year=n(0)*100+n(2);
+ let leap=year%4==0&&(year%100!=0||year%400==0);
+ let max_day=match n(5){1|3|5|7|8|10|12=>31,4|6|9|11=>30,2=>if leap{29}else{28},_=>0};
+ (1..=max_day).contains(&n(8))&&n(11)<24&&n(14)<60&&n(17)<60
 }
 fn evidence(s:&str)->bool{
  !s.is_empty()&&s.len()<=300 && !s.starts_with('/') && !s.starts_with('\\')
@@ -108,6 +111,18 @@ pub fn parse(raw:&str)->Result<LiveSnapshot,String>{
   }
  }
  #[test]fn invalid_future_time(){let s=parse(&format!("{HEAD}a\tM4\tExample\tverified\tx.log\t2026-12-16T11:00:01Z\n")).unwrap();assert_eq!(s.verified_count(),0);}
+ #[test]fn impossible_calendar_dates_do_not_earn_credit(){
+  let header="PROJECTPROGRESS-CHECKS\t1\t2026-12-31T00:00:00Z\n";
+  for invalid in ["2026-02-29T10:59:01Z","2026-04-31T10:59:01Z","2026-02-30T10:59:01Z"] {
+   let row=format!("{header}a\tM4\tExample\tverified\tx.log\t{invalid}\n");
+   assert_eq!(parse(&row).unwrap().verified_count(),0,"{invalid}");
+  }
+  let bad_header="PROJECTPROGRESS-CHECKS\t1\t2026-02-30T00:00:00Z\na\tM4\tExample\tplanned\t\t\n";
+  assert!(parse(bad_header).is_err());
+  let leap="PROJECTPROGRESS-CHECKS\t1\t2024-02-29T12:00:00Z\na\tM4\tExample\tverified\tx.log\t2024-02-29T11:59:00Z\n";
+  assert_eq!(parse(leap).unwrap().verified_count(),1);
+  assert!(utc("2000-02-29T23:59:59Z"));assert!(!utc("1900-02-29T00:00:00Z"));assert!(!utc("2100-02-29T00:00:00Z"));assert!(!utc("2026-11-31T00:00:00Z"));
+ }
  #[test]fn duplicate_rejected(){let row="a\tM4\tA\tplanned\t\t\n";assert!(parse(&format!("{HEAD}{row}{row}")).is_err());}
  #[test]fn non_path_reads_rejected(){assert!(LiveReader::default().refresh(Path::new("relative.tsv")).is_err())}
  #[test]fn mtime_refresh(){
