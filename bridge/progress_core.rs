@@ -95,12 +95,23 @@ fn parse(raw:&str)->Vec<Milestone>{
  const STATES:&[&str]=&["verified locally","verified","implemented","tested","complete","completed","done","in progress","blocked","not started","deferred","pending","open","todo","planned","failed","rolled back","reverted"];
  let mut out=vec![];
  let mut code:Option<(char,usize)>=None;
+ let mut comment=false;
  // table: inside a pipe table. status_table: its second header cell is "Status".
  let (mut table,mut status_table)=(false,false);
  let mut lines=raw.trim_start_matches('\u{feff}').lines().map(str::trim).peekable();
  while let Some(l)=lines.next(){
  if let Some((c,n))=code{
   if fence(l).is_some_and(|(d,m,rest)|d==c&&m>=n&&rest.is_empty()){code=None}
+  continue
+ }
+ if comment||l.starts_with("<!--"){
+  table=false;status_table=false;
+  let mut rest=l;
+  comment=loop{
+   let Some(end)=rest.find("-->") else {break true};
+   rest=rest[end+3..].trim_start();
+   if !rest.starts_with("<!--"){break false}
+  };
   continue
  }
  if let Some((c,n,info))=fence(l){
@@ -136,6 +147,13 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn standalone_html_comments_do_not_count_as_progress(){
+  assert_eq!(credit("<!--\n- [x] Example\n| Hidden | Verified | note |\n-->\n- [ ] Actual\n"),vec![false]);
+  assert_eq!(credit("<!-- - [x] hidden -->\n<!-->\n<!--->\n<!-- closed --> <!-- second\n- [x] Hidden\n-->\n- [ ] Visible\n<!--\n- [x] hidden through EOF"),vec![false]);
+  assert_eq!(credit("<!--\n```\n- [x] hidden\n-->\n- [x] visible\n```\n<!--\n```\n- [ ] visible\n"),vec![true,false]);
+  assert_eq!(credit("| Milestone | Status | Date |\n| --- | --- | --- |\n| M1 First | Done | d |\n<!-- break table -->\n| M2 Orphan | CustomUnfamiliarStatus | d |\n<!-- new status table -->\n| Milestone | Status | Date |\n| --- | --- | --- |\n| M3 Second | CustomUnfamiliarStatus | d |"),vec![true,false]);
+  assert_eq!(credit("- [x] Visible <!-- note -->\n- [ ] Also visible"),vec![true,false]);
+ }
  #[test]fn malformed_utf8_priority_is_not_credit(){
   let dir=std::env::current_dir().unwrap().join(format!("utf8-source-{}",std::process::id()));
   std::fs::create_dir_all(dir.join("docs")).unwrap();
