@@ -35,7 +35,7 @@ fn doc(root:&Path,p:&str)->Result<Option<(String,bool)>,String>{
   String::from_utf16(&units).map_err(|_|format!("Invalid UTF-16 in {p}; overall progress is unknown."))?
  }else{
   if cut{bytes.truncate(bytes.iter().rposition(|&b|b==b'\n').unwrap_or(0));}
-  String::from_utf8_lossy(&bytes).into_owned()
+  String::from_utf8(bytes).map_err(|_|format!("Invalid UTF-8 in {p}; overall progress is unknown"))?
  };
  Ok(Some((text,cut)))
 }
@@ -136,6 +136,28 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn malformed_utf8_priority_is_not_credit(){
+  let dir=std::env::current_dir().unwrap().join(format!("utf8-source-{}",std::process::id()));
+  std::fs::create_dir_all(dir.join("docs")).unwrap();
+  let high=dir.join("docs/PROGRESS.md");let low=dir.join("PROGRESS.md");
+  std::fs::write(&low,b"- [x] Lower priority\n").unwrap();
+  std::fs::write(&high,b"- [x] apparent done \xff\n").unwrap();
+  let malformed=read_project(&dir);
+  std::fs::write(&high,b"\xef\xbb\xbf- [ ] Valid UTF8 with BOM\n").unwrap();
+  let valid=read_project(&dir).unwrap();
+  std::fs::remove_file(&high).unwrap();std::fs::remove_file(low).unwrap();
+  std::fs::remove_dir(dir.join("docs")).unwrap();std::fs::remove_dir(dir).unwrap();
+  assert!(malformed.unwrap_err().contains("Invalid UTF-8 in docs/PROGRESS.md"));
+  assert_eq!((valid.completed(),valid.milestones.len()),(0,1));
+ }
+ #[test]fn utf8_cut_drops_incomplete_line(){
+  let dir=std::env::current_dir().unwrap().join(format!("utf8-cut-{}",std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();let p=dir.join("PROGRESS.md");
+  let mut raw=b"- [ ] Keep\n".to_vec();raw.extend("x".repeat(65522).as_bytes());
+  raw.extend("\u{4e2d}".repeat(5).as_bytes());
+  std::fs::write(&p,raw).unwrap();let result=read_project(&dir);std::fs::remove_file(p).unwrap();std::fs::remove_dir(dir).unwrap();
+  let x=result.unwrap();assert!(x.truncated);assert_eq!((x.completed(),x.milestones.len()),(0,1));
+ }
  #[test]fn utf16_priority_and_malformed(){
   let dir=std::env::current_dir().unwrap().join(format!("utf16-source-{}",std::process::id()));
   std::fs::create_dir_all(dir.join("docs")).unwrap();
