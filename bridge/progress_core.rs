@@ -78,9 +78,9 @@ pub fn read_project(root:&Path)->Result<Snapshot,String>{
 fn task(l:&str)->Option<(char,&str)>{
  let number=l.trim_start_matches(|c:char|c.is_ascii_digit());
  let rest=if number.len()<l.len(){number.strip_prefix(['.',')'])?}else{l.strip_prefix(['-','*','+'])?};
- let mut c=rest.strip_prefix(" [")?.chars();
+ let mut c=rest.strip_prefix([' ','\t'])?.trim_start_matches([' ','\t']).strip_prefix('[')?.chars();
  let mark=c.next()?;
- let text=c.as_str().strip_prefix(']')?.trim();
+ let text=c.as_str().strip_prefix(']')?.strip_prefix([' ','\t'])?.trim();
  (matches!(mark,'x'|'X'|' '|'-'|'~'|'/')&&!text.is_empty()).then_some((mark,text))
 }
 // Returns the character, run length and remainder of a code fence line.
@@ -216,6 +216,11 @@ fn parse(raw:&str)->Vec<Milestone>{
    "Implemented, verified locally","Implemented, tested, verified locally"]{
    assert_eq!(credit(&format!("| A | {s} |\n")),vec![true],"{s}");
   }
+ }
+ #[test]fn task_markers_require_separating_whitespace(){
+  let raw="- [x]-not-a-checkbox\n- [x] Valid\n+  [ ] Multiple spaces\n*\t[x]\tTab separated\n12.  [~] Numbered open\n";
+  assert_eq!(credit(raw),vec![true,false,true,false]);
+  assert!(credit("- [x](url)\n-[x] NoSpace\n- [x]  \n- [?] Bad\n").is_empty());
  }
  #[test]fn every_task_marker_counts(){
   let raw="\u{feff}- [ ] A\n* [ ] B\n+ [ ] C\n1. [ ] D\n2) [ ] E\n- [-] F\n- [~] G\n- [/] H\n- [x] I\n* [X] J\n- [link](x)\n";
