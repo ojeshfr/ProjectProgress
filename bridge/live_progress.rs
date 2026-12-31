@@ -19,13 +19,14 @@ impl LiveReader{
   let m=metadata(path).inspect_err(|_|self.last=None)?;
   let stamp=m.modified().ok().map(|t|(t,m.len()));
   if stamp.is_some()&&stamp==self.last{return Ok(None)}
-  // Cache invalid stable revisions too, so a timer does not scan them repeatedly.
-  self.last=stamp;
+  self.last=None;
   let mut bytes=Vec::new();
   fs::File::open(path).and_then(|f|f.take(MAX+1).read_to_end(&mut bytes)).map_err(|_|"Could not read checkpoint ledger locally.".to_owned())?;
   if bytes.len() as u64>MAX{return Err("Checkpoint ledger is too large.".into())}
   let after=metadata(path).ok().and_then(|m|m.modified().ok().map(|t|(t,m.len())));
-  if let Some(first)=stamp{if after!=Some(first){self.last=None;return Err("Ledger changed while reading; refresh again.".into())}}
+  if let Some(first)=stamp{if after!=Some(first){return Err("Ledger changed while reading; refresh again.".into())}}
+  // Cache invalid stable revisions too, so a timer does not scan them repeatedly.
+  self.last=stamp;
   let raw=std::str::from_utf8(&bytes).map_err(|_|"Ledger must be UTF-8.".to_owned())?;
   parse(raw).map(Some)
  }
@@ -155,4 +156,42 @@ pub fn parse(raw:&str)->Result<LiveSnapshot,String>{
    assert_eq!(s.verified_count(),1,"{e:?}");assert_eq!(s.checks[0].evidence,e);
   }
  }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn transient_share_lock_retries_same_revision() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir=std::env::current_dir().unwrap().join(format!("lock-test-{}",std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path=dir.join("ledger.tsv");
+    fs::write(&path,"PROJECTPROGRESS-CHECKS\t1\t2026-12-16T11:00:00Z\na\tM4\tExample\tverified\tx.log\t2026-12-16T10:59:01Z\n").unwrap();
+    let lock=fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let mut reader=LiveReader::default();
+    assert!(metadata(&path).is_ok(),"metadata should remain readable");
+    assert!(reader.refresh(&path).is_err(),"share lock should fail read");
+    drop(lock);
+    let result=reader.refresh(&path);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    assert_eq!(result.unwrap().expect("retry after transient read failure").verified_count(),1);
+}
+#[cfg(test)]
+#[test]
+fn stable_invalid_revision_is_cached_but_valid_update_is_read() {
+    let dir=std::env::current_dir().unwrap().join(format!("stable-invalid-test-{}",std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path=dir.join("ledger.tsv");
+    let mut reader=LiveReader::default();
+    fs::write(&path,"bad-header\n").unwrap();
+    assert!(reader.refresh(&path).is_err());
+    assert!(reader.refresh(&path).unwrap().is_none());
+    fs::write(&path,[255,254,0]).unwrap();
+    assert!(reader.refresh(&path).is_err());
+    assert!(reader.refresh(&path).unwrap().is_none());
+    fs::write(&path,"PROJECTPROGRESS-CHECKS\t1\t2026-12-16T11:00:00Z\na\tM4\tExample\tverified\tx.log\t2026-12-16T10:59:01Z\n").unwrap();
+    assert_eq!(reader.refresh(&path).unwrap().unwrap().verified_count(),1);
+    assert!(reader.refresh(&path).unwrap().is_none());
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&dir).unwrap();
 }
