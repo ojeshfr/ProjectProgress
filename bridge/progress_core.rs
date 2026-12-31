@@ -116,27 +116,68 @@ fn comment_open(mut rest:&str,mut open:bool)->bool{
  }
  open
 }
+fn indent_cols(l:&str)->usize{
+ let mut cols=0;
+ for b in l.bytes(){match b{b' '=>cols+=1,b'\t'=>cols+=4-(cols%4),_=>break}}
+ cols
+}
+fn is_thematic_break(l:&str)->bool{
+ let mut bytes=l.bytes().filter(|&b|b!=b' '&&b!=b'\t');
+ let Some(first@(b'-'|b'*'|b'_'))=bytes.next() else{return false};
+ let mut n=1usize;
+ for b in bytes{if b!=first{return false}n+=1;}
+ n>=3
+}
+fn list_content_col(raw:&str,l:&str,indent:usize)->Option<usize>{
+ if is_thematic_break(l){return None}
+ let s=raw.trim_start_matches([' ','\t']);
+ let number=s.trim_start_matches(|c:char|c.is_ascii_digit());
+ let rest=if number.len()<s.len(){number.strip_prefix(['.',')'])?}else{s.strip_prefix(['-','*','+'])?};
+ if !rest.starts_with([' ','\t']){return None}
+ let marker_end=indent+(s.len()-rest.len());
+ let (mut col,mut after)=(marker_end,rest);
+ while let Some(&b)=after.as_bytes().first(){
+  match b{b' '=>col+=1,b'\t'=>col+=4-(col%4),_=>break}
+  after=&after[1..];
+ }
+ Some(if after.is_empty()||col-marker_end>4{marker_end+1}else{col})
+}
 fn parse(raw:&str)->Vec<Milestone>{
  const STATES:&[&str]=&["verified locally","verified","implemented","tested","complete","completed","done","in progress","blocked","not started","deferred","pending","open","todo","planned","failed","rolled back","reverted"];
  let mut out=vec![];
  let mut code:Option<(char,usize)>=None;
  let mut comment=false;
+ let mut indented_code=false;
+ let mut after_blank=true;
+ let mut list_cols:Vec<usize>=vec![];
  // table: inside a pipe table. status_table: its second header cell is "Status".
  let (mut table,mut status_table)=(false,false);
- let mut lines=raw.trim_start_matches('\u{feff}').lines().map(str::trim).peekable();
- while let Some(l)=lines.next(){
+ let mut lines=raw.trim_start_matches('\u{feff}').lines().peekable();
+ while let Some(raw_line)=lines.next(){
+ let l=raw_line.trim();
  if let Some((c,n))=code{
   if fence(l).is_some_and(|(d,m,rest)|d==c&&m>=n&&rest.is_empty()){code=None}
+  after_blank=false;
   continue
  }
- if comment||l.starts_with("<!--"){
-  table=false;status_table=false;
-  comment=comment_open(l,comment);
+ if comment{
+  table=false;status_table=false;after_blank=false;
+  comment=comment_open(l,true);
   continue
+ }
+ if l.is_empty(){table=false;status_table=false;indented_code=false;after_blank=true;continue}
+ let indent=indent_cols(raw_line);
+ if indented_code{if indent>=4{continue}indented_code=false;}
+ if after_blank&&list_cols.is_empty()&&indent>=4{indented_code=true;after_blank=false;continue}
+ after_blank=false;
+ list_cols.retain(|&col|col<=indent);
+ if l.starts_with("<!--"){
+  table=false;status_table=false;comment=comment_open(l,false);continue
  }
  if let Some((c,n,info))=fence(l){
   if c=='~'||!info.contains('`'){code=Some((c,n));table=false;status_table=false;continue}
  }
+ if let Some(col)=list_content_col(raw_line,l,indent){list_cols.push(col)}
  comment=comment_open(l,false);
  if !l.starts_with('|'){
   table=false;status_table=false;
@@ -146,7 +187,7 @@ fn parse(raw:&str)->Vec<Milestone>{
   }
  }else if !separator(l){
   let f:Vec<_>=l.trim_matches('|').split('|').map(|s|s.trim().trim_matches('*')).collect();
-  if !table&&lines.peek().is_some_and(|n|separator(n)){
+  if !table&&lines.peek().is_some_and(|n|separator(n.trim())){
    table=true;status_table=f.get(1).is_some_and(|h|h.eq_ignore_ascii_case("status"));
    continue
   }
@@ -168,6 +209,23 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn standalone_indented_examples_are_not_progress(){
+  assert_eq!(credit("Example:\n\n    - [x] Code\n\n- [ ] Actual"),vec![false]);
+  assert_eq!(credit("\u{feff}    - [x] Leading code\n\n- [ ] Actual"),vec![false]);
+  assert_eq!(credit("Example:\n\n    - [x] One\n    \n    - [x] Two\n\n- [ ] Actual"),vec![false]);
+  assert_eq!(credit("Example:\n\n\t- [x] Tab\n\n \t- [x] Mixed\n\n   - [x] Three spaces"),vec![true]);
+  assert_eq!(credit("Example:\n\n    ```\n    <!--\n    | M1 | Done |\n    - [x] Fake\n\n- [ ] Actual"),vec![false]);
+ }
+ #[test]fn nested_checklists_and_other_blocks_are_preserved(){
+  assert_eq!(credit("- [ ] Parent\n\n    - [x] Child"),vec![false,true]);
+  assert_eq!(credit("- Phase\n\n    - [x] Child"),vec![true]);
+  assert_eq!(credit("10. Phase\n\n    - [x] Child"),vec![true]);
+  assert_eq!(credit("Tasks:\n    - [ ] Item"),vec![false]);
+  assert_eq!(credit("- [ ] Parent\n\n  ```\n  - [x] Fence\n  ```\n\n    - [x] Child"),vec![false,true]);
+  assert_eq!(credit("- [ ] Real\n\n## Example\n\n    - [x] Fake\n\n- [ ] Actual"),vec![false,false]);
+  assert_eq!(credit("- [ ] Real\n\n- - -\n\n    - [x] Fake"),vec![false]);
+  assert_eq!(credit("  | Milestone | Status |\n  | --- | --- |\n  | M1 | Done |"),vec![true]);
+ }
  #[test]fn standalone_html_comments_do_not_count_as_progress(){
   assert_eq!(credit("<!--\n- [x] Example\n| Hidden | Verified | note |\n-->\n- [ ] Actual\n"),vec![false]);
   assert_eq!(credit("<!-- - [x] hidden -->\n<!-->\n<!--->\n<!-- closed --> <!-- second\n- [x] Hidden\n-->\n- [ ] Visible\n<!--\n- [x] hidden through EOF"),vec![false]);
