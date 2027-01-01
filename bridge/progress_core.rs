@@ -148,6 +148,20 @@ fn list_content_col(raw:&str,l:&str,indent:usize)->Option<usize>{
  }
  Some(if after.is_empty()||col-marker_end>4{marker_end+1}else{col})
 }
+fn list_opens_indented_code(raw:&str,l:&str,indent:usize)->bool{
+ if is_thematic_break(l){return false}
+ let s=raw.trim_start_matches([' ','\t']);
+ let Some(rest)=strip_list_marker(s) else{return false};
+ if !rest.starts_with([' ','\t']){return false}
+ let marker_end=indent+(s.len()-rest.len());
+ let (mut col,mut after)=(marker_end,rest);
+ while let Some(&b)=after.as_bytes().first(){
+  match b{b' '=>col+=1,b'\t'=>col+=4-(col%4),_=>break}
+  after=&after[1..];
+ }
+ !after.is_empty()&&col-marker_end>4
+}
+
 fn parse(raw:&str)->Vec<Milestone>{
  const STATES:&[&str]=&["verified locally","verified","implemented","tested","complete","completed","done","in progress","blocked","not started","deferred","pending","open","todo","planned","failed","rolled back","reverted"];
  let mut out=vec![];
@@ -178,13 +192,18 @@ fn parse(raw:&str)->Vec<Milestone>{
  if indented_code{if indent>=code_indent{continue}indented_code=false;}
  if after_blank&&indent>=code_indent{indented_code=true;after_blank=false;continue}
  after_blank=false;
+ if let Some(col)=list_content_col(raw_line,l,indent){
+  list_cols.push(col);
+  if list_opens_indented_code(raw_line,l,indent){
+   table=false;status_table=false;indented_code=true;continue
+  }
+ }
  if l.starts_with("<!--"){
   table=false;status_table=false;comment=comment_open(l,false);continue
  }
  if let Some((c,n,info))=fence(l){
   if c=='~'||!info.contains('`'){code=Some((c,n));table=false;status_table=false;continue}
  }
- if let Some(col)=list_content_col(raw_line,l,indent){list_cols.push(col)}
  comment=comment_open(l,false);
  if !l.starts_with('|'){
   table=false;status_table=false;
@@ -435,5 +454,22 @@ fn parse(raw:&str)->Vec<Milestone>{
   let raw="x".repeat(65537)+"\n- [x] Beyond limit\n";std::fs::write(&p,raw).unwrap();
   assert!(read_project(&dir).unwrap().milestones.is_empty());
   std::fs::remove_file(p).unwrap();std::fs::remove_dir(dir).unwrap();
+ }
+}
+
+#[cfg(test)]
+mod list_opening_code_tests {
+ use super::*;
+ fn marks(s:&str)->Vec<bool>{parse(s).iter().map(|m|m.verified).collect()}
+ #[test] fn excessive_marker_spacing_is_code_not_task(){
+  for s in ["-     [x] Example", "1.     [x] Example", "*      [ ] Example", "+ \t  [x] Example"]{assert!(marks(s).is_empty(),"{s:?}");}
+ }
+ #[test] fn code_continuation_does_not_earn_credit(){
+  assert_eq!(marks("-     [x] Example\n      - [x] More code\n\n- [ ] Actual"),vec![false]);
+  assert_eq!(marks("1.     [x] Example\n       - [x] More code\n\n2. [ ] Actual"),vec![false]);
+ }
+ #[test] fn valid_one_to_four_columns_remain_tasks(){
+  for n in 1..=4{assert_eq!(marks(&format!("-{}[x] Actual", " ".repeat(n))),vec![true]);}
+  for s in ["-\t[x] Actual","1.\t[x] Actual","- [ ] Parent\n  -    [x] Actual"]{assert_eq!(marks(s).last(),Some(&true),"{s:?}");}
  }
 }
