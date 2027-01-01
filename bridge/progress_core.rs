@@ -165,7 +165,7 @@ fn list_opens_indented_code(raw:&str,l:&str,indent:usize)->bool{
 fn parse(raw:&str)->Vec<Milestone>{
  const STATES:&[&str]=&["verified locally","verified","implemented","tested","complete","completed","done","in progress","blocked","not started","deferred","pending","open","todo","planned","failed","rolled back","reverted"];
  let mut out=vec![];
- let mut code:Option<(char,usize)>=None;
+ let mut code:Option<(char,usize,Option<usize>)>=None;
  let mut comment=false;
  let mut indented_code=false;
  let mut after_blank=true;
@@ -175,10 +175,17 @@ fn parse(raw:&str)->Vec<Milestone>{
  let mut lines=raw.trim_start_matches('\u{feff}').lines().peekable();
  while let Some(raw_line)=lines.next(){
  let l=raw_line.trim();
- if let Some((c,n))=code{
-  if fence(l).is_some_and(|(d,m,rest)|d==c&&m>=n&&rest.is_empty()){code=None}
-  after_blank=false;
-  continue
+ if let Some((c,n,list_col))=code{
+  if l.is_empty(){after_blank=false;continue}
+  let indent=indent_cols(raw_line);
+  if list_col.is_some_and(|col|indent<col){
+   code=None;
+  }else{
+   if list_col.map_or(true,|col|indent<=col+3)
+    &&fence(l).is_some_and(|(d,m,rest)|d==c&&m>=n&&rest.is_empty()){code=None}
+   after_blank=false;
+   continue
+  }
  }
  if comment{
   table=false;status_table=false;after_blank=false;
@@ -197,12 +204,16 @@ fn parse(raw:&str)->Vec<Milestone>{
   if list_opens_indented_code(raw_line,l,indent){
    table=false;status_table=false;indented_code=true;continue
   }
+  if let Some((c,n,info))=strip_list_marker(l)
+   .and_then(|rest|fence(rest.trim_start_matches([' ','\t']))){
+   if c=='~'||!info.contains('`'){code=Some((c,n,Some(col)));table=false;status_table=false;continue}
+  }
  }
  if l.starts_with("<!--"){
   table=false;status_table=false;comment=comment_open(l,false);continue
  }
  if let Some((c,n,info))=fence(l){
-  if c=='~'||!info.contains('`'){code=Some((c,n));table=false;status_table=false;continue}
+  if c=='~'||!info.contains('`'){code=Some((c,n,list_cols.last().copied()));table=false;status_table=false;continue}
  }
  comment=comment_open(l,false);
  if !l.starts_with('|'){
@@ -471,5 +482,40 @@ mod list_opening_code_tests {
  #[test] fn valid_one_to_four_columns_remain_tasks(){
   for n in 1..=4{assert_eq!(marks(&format!("-{}[x] Actual", " ".repeat(n))),vec![true]);}
   for s in ["-\t[x] Actual","1.\t[x] Actual","- [ ] Parent\n  -    [x] Actual"]{assert_eq!(marks(s).last(),Some(&true),"{s:?}");}
+ }
+}
+
+#[cfg(test)]
+mod list_fence_tests {
+ use super::*;
+ fn rows(s:&str)->Vec<(String,bool)>{parse(s).into_iter().map(|m|(m.title,m.verified)).collect()}
+ #[test] fn list_item_opening_fence_is_not_progress(){
+  for s in ["- ```markdown\n  - [x] Example\n  ```\n- [ ] Actual", "1. ~~~\n   - [x] Example\n   ~~~\n2. [ ] Actual", "- [ ] Parent\n  - ```\n    - [x] Example\n    ```\n  - [ ] Child"] {
+   let actual=rows(s);
+   assert!(!actual.iter().any(|r|r.0=="Example"),"{s:?}: {actual:?}");
+   assert_eq!(actual.last().map(|r|(r.0.as_str(),r.1)),Some((if s.contains("Parent"){"Child"}else{"Actual"},false)));
+  }
+ }
+ #[test] fn unclosed_list_fence_ends_on_container_exit(){
+  let s="- ```markdown\n  - [x] Example\n\n- [ ] Actual";
+  assert_eq!(rows(s),vec![("Actual".to_owned(),false)]);
+ }
+}
+#[cfg(test)]
+mod list_fence_edge_tests{
+ use super::*;
+ fn marks(s:&str)->Vec<(String,bool)>{parse(s).into_iter().map(|m|(m.title,m.verified)).collect()}
+ #[test]fn closing_fence_indentation_length_and_character_are_bounded(){
+  for s in [
+   "- ```\n  - [x] A\n      ```\n  - [x] B\n     ```\n- [ ] Actual",
+   "- ````\n  - [x] A\n  ```\n  ~~~\n  ```` info\n  - [x] B\n  `````\n- [ ] Actual",
+   "- ~~~\n  - [x] A\n\n  - [x] B\n- [ ] Actual",
+   "- ```\n  - [x] A\n- ```md\n  - [x] B\n  ```\n- [ ] Actual",
+   "10. ~~~\n    - [x] Example\n   - [ ] Actual"
+  ]{assert_eq!(marks(s),vec![("Actual".into(),false)],"{s:?}");}
+ }
+ #[test]fn list_continuation_fence_and_invalid_info_preserve_real_tasks(){
+  assert_eq!(marks("- [ ] Parent\n  ```\n  - [x] Example\n- [ ] Actual"),vec![("Parent".into(),false),("Actual".into(),false)]);
+  assert_eq!(marks("- ```foo`bar\n  - [x] Nested\n- ```foo\\`bar\n  - [x] Nested2"),vec![("Nested".into(),true),("Nested2".into(),true)]);
  }
 }
