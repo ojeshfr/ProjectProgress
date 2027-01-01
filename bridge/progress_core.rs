@@ -167,6 +167,9 @@ fn parse(raw:&str)->Vec<Milestone>{
  let mut out=vec![];
  let mut code:Option<(char,usize,Option<usize>)>=None;
  let mut comment=false;
+ let mut pre:Option<Option<usize>>=None;
+ let pre_open=|s:&str|{let b=s.as_bytes();b.get(..4).is_some_and(|t|t.eq_ignore_ascii_case(b"<pre"))&&matches!(b.get(4),None|Some(b' '|b'\t'|b'>'))};
+ let pre_close=|s:&str|s.as_bytes().windows(6).any(|w|w.eq_ignore_ascii_case(b"</pre>"));
  let mut indented_code=false;
  let mut after_blank=true;
  let mut list_cols:Vec<usize>=vec![];
@@ -175,6 +178,18 @@ fn parse(raw:&str)->Vec<Milestone>{
  let mut lines=raw.trim_start_matches('\u{feff}').lines().peekable();
  while let Some(raw_line)=lines.next(){
  let l=raw_line.trim();
+ if let Some(list_col)=pre{
+  table=false;status_table=false;
+  if l.is_empty(){after_blank=false;continue}
+  let indent=indent_cols(raw_line);
+  if list_col.is_some_and(|col|indent<col){
+   pre=None;
+  }else{
+   if pre_close(l){pre=None}
+   after_blank=false;
+   continue
+  }
+ }
  if let Some((c,n,list_col))=code{
   if l.is_empty(){after_blank=false;continue}
   let indent=indent_cols(raw_line);
@@ -214,6 +229,9 @@ fn parse(raw:&str)->Vec<Milestone>{
  }
  if let Some((c,n,info))=fence(l){
   if c=='~'||!info.contains('`'){code=Some((c,n,list_cols.last().copied()));table=false;status_table=false;continue}
+ }
+ if indent<code_indent&&pre_open(l){
+  table=false;status_table=false;pre=if pre_close(l){None}else{Some(list_cols.last().copied())};continue
  }
  comment=comment_open(l,false);
  if !l.starts_with('|'){
@@ -518,4 +536,31 @@ mod list_fence_edge_tests{
   assert_eq!(marks("- [ ] Parent\n  ```\n  - [x] Example\n- [ ] Actual"),vec![("Parent".into(),false),("Actual".into(),false)]);
   assert_eq!(marks("- ```foo`bar\n  - [x] Nested\n- ```foo\\`bar\n  - [x] Nested2"),vec![("Nested".into(),true),("Nested2".into(),true)]);
  }
+}
+
+#[cfg(test)] mod raw_pre_regression {
+ use super::*;
+ #[test] fn pre_basic_block_and_trailing_task(){assert_eq!(parse("<pre>\n- [x] Example\n</pre>\n- [ ] Real task").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_uppercase_attrs_and_unclosed_eof(){assert_eq!(parse("- [x] Real\n<PRE class=\"example\">\n- [x] Sample\n\n- [ ] Sample two").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_same_line_close_and_case_insensitive(){assert_eq!(parse("<PrE class=\"x\">- [x] Example</pRe>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_multiline_open_tag(){assert_eq!(parse("<pre\n  class=\"example\">\n- [x] Example\n</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_tab_boundary(){assert_eq!(parse("<pre\tid=\"a\">\n- [x] Example\n</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_rejects_tag_prefix_hyphen_and_self_closing(){assert_eq!(parse("<prefix>\n- [x] One\n</prefix>\n<pre-x>\n- [x] Two\n</pre-x>\n<pre/>\n- [x] Three").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true,true,true]);}
+ #[test] fn pre_requires_exact_case_insensitive_close(){assert_eq!(parse("<pre>\n- [x] One\n</prefix>\n- [x] Two\n</pre >\n- [x] Three\n</pre\n- [x] Four\n</PRE> - [x] Five\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_ignores_inline_occurrences(){assert_eq!(parse("- [x] Uses <pre> tag\nNote <pre>\n- [ ] Still real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true,false]);}
+ #[test] fn pre_top_level_indent_3_opens(){assert_eq!(parse("   <pre>\n- [x] Example\n</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_top_level_indent_4_after_text_ignored(){assert_eq!(parse("Note\n    <pre>\n- [x] Real\n</pre>").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_top_level_indent_4_after_blank_stays_indented_code(){assert_eq!(parse("\n    <pre>\n- [x] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_list_indent_5_opens_and_preserves_nested_list(){assert_eq!(parse("- [x] Parent\n     <pre>\n  - [x] Example\n  </pre>\n  - [ ] Child").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true,false]);}
+ #[test] fn pre_list_indent_6_ignored(){assert_eq!(parse("- Parent\n      <pre>\n  - [x] Real\n  </pre>").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_internal_unclosed_fence(){assert_eq!(parse("<pre>\n```md\n- [x] Example\n</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_internal_unclosed_comment(){assert_eq!(parse("<pre>\n<!-- unclosed\n- [x] Example\n</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_same_line_comment_on_open(){assert_eq!(parse("<pre><!-- unclosed\n- [x] Example\n</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_inside_fenced_code(){assert_eq!(parse("```html\n<pre>\n```\n- [x] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_inside_html_comment(){assert_eq!(parse("<!--\n<pre>\n-->\n- [x] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_multiline_resets_status_table(){assert_eq!(parse("| Task | Status |\n| --- | --- |\n| M1 One | Done |\n<pre>\n| M2 Fake | Unknown |\n</pre>\n| M3 After | Unknown |").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_single_line_resets_status_table(){assert_eq!(parse("| Task | Status |\n| --- | --- |\n| M1 One | Done |\n<pre>x</pre>\n| M2 After | Unknown |").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![true]);}
+ #[test] fn pre_utf8_boundary_safety(){assert_eq!(parse("<p€\n<pre>\n- [x] Example\n€</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_container_dedent(){assert_eq!(parse("- Parent\n  <pre>\n  - [x] Example\n- [ ] Actual").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
+ #[test] fn pre_container_blank_and_close(){assert_eq!(parse("- Parent\n  <pre>\n  - [x] Example\n\n  - [x] Second example\n  </pre>\n  - [ ] Actual\n- [x] Final").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false,true]);}
 }
