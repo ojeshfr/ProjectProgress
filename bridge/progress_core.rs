@@ -74,10 +74,17 @@ pub fn read_project(root:&Path)->Result<Snapshot,String>{
  }
  Ok(out)
 }
+fn strip_list_marker(s:&str)->Option<&str>{
+ let number=s.trim_start_matches(|c:char|c.is_ascii_digit());
+ match s.len()-number.len(){
+  0=>s.strip_prefix(['-','*','+']),
+  1..=9=>number.strip_prefix(['.',')']),
+  _=>None,
+ }
+}
 // Returns the checkbox mark and text of a Markdown task list line.
 fn task(l:&str)->Option<(char,&str)>{
- let number=l.trim_start_matches(|c:char|c.is_ascii_digit());
- let rest=if number.len()<l.len(){number.strip_prefix(['.',')'])?}else{l.strip_prefix(['-','*','+'])?};
+ let rest=strip_list_marker(l)?;
  let mut c=rest.strip_prefix([' ','\t'])?.trim_start_matches([' ','\t']).strip_prefix('[')?.chars();
  let mark=c.next()?;
  let text=c.as_str().strip_prefix(']')?.strip_prefix([' ','\t'])?.trim();
@@ -131,8 +138,7 @@ fn is_thematic_break(l:&str)->bool{
 fn list_content_col(raw:&str,l:&str,indent:usize)->Option<usize>{
  if is_thematic_break(l){return None}
  let s=raw.trim_start_matches([' ','\t']);
- let number=s.trim_start_matches(|c:char|c.is_ascii_digit());
- let rest=if number.len()<s.len(){number.strip_prefix(['.',')'])?}else{s.strip_prefix(['-','*','+'])?};
+ let rest=strip_list_marker(s)?;
  if !rest.starts_with([' ','\t']){return None}
  let marker_end=indent+(s.len()-rest.len());
  let (mut col,mut after)=(marker_end,rest);
@@ -210,6 +216,22 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn long_ordered_markers_are_not_milestones(){
+  for line in ["1234567890. [x] Example","1234567890) [x] Example","0000000001. [x] Leading zero overflow","123456789012345. [ ] Open"]{
+   assert!(parse(line).is_empty(),"{line}");
+   assert_eq!(list_content_col(line,line,0),None);
+  }
+ }
+ #[test]fn invalid_ordered_markers_do_not_promote_indented_examples(){
+  assert!(parse("1234567890. [x] Not a list item\n\n            - [x] Indented code example").is_empty());
+  assert_eq!(credit("- [x] Parent\n  1234567890. Not a child item\n\n              - [x] Indented code inside parent"),vec![true]);
+ }
+ #[test]fn valid_ordered_markers_and_boundaries_remain(){
+  for line in ["1. [x] One dot","1) [x] One paren","0. [x] Zero dot","123456789. [x] Nine dot","123456789) [x] Nine paren","000000000. [x] Nine zeros","123456789.\t[x] Nine tab"]{assert_eq!(credit(line),vec![true],"{line}");}
+  assert_eq!(credit("123456789. [x] Parent nine\n\n           - [ ] Nested child"),vec![true,false]);
+  assert_eq!(credit("123456789) [x] Parent nine paren\n\n               - [x] Indented code in nine paren"),vec![true]);
+  assert_eq!(credit("1. [x] Outer\n   1) [ ] Inner\n\n          - [x] Ignored example"),vec![true,false]);
+ }
  #[test]fn nested_indented_examples_are_not_progress(){
   assert_eq!(credit("- [ ] Parent\n\n      - [x] Example\n      - [x] Another example\n\n    - [x] Child"),vec![false,true]);
   assert_eq!(credit("10. Parent\n\n        - [x] Code\n\n        - [x] More code\n    - [ ] Actual"),vec![false]);
