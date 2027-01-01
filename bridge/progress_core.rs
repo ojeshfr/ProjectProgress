@@ -167,10 +167,11 @@ fn parse(raw:&str)->Vec<Milestone>{
  }
  if l.is_empty(){table=false;status_table=false;indented_code=false;after_blank=true;continue}
  let indent=indent_cols(raw_line);
- if indented_code{if indent>=4{continue}indented_code=false;}
- if after_blank&&list_cols.is_empty()&&indent>=4{indented_code=true;after_blank=false;continue}
- after_blank=false;
  list_cols.retain(|&col|col<=indent);
+ let code_indent=list_cols.last().map_or(4,|&col|col+4);
+ if indented_code{if indent>=code_indent{continue}indented_code=false;}
+ if after_blank&&indent>=code_indent{indented_code=true;after_blank=false;continue}
+ after_blank=false;
  if l.starts_with("<!--"){
   table=false;status_table=false;comment=comment_open(l,false);continue
  }
@@ -209,6 +210,13 @@ fn parse(raw:&str)->Vec<Milestone>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn nested_indented_examples_are_not_progress(){
+  assert_eq!(credit("- [ ] Parent\n\n      - [x] Example\n      - [x] Another example\n\n    - [x] Child"),vec![false,true]);
+  assert_eq!(credit("10. Parent\n\n        - [x] Code\n\n        - [x] More code\n    - [ ] Actual"),vec![false]);
+  assert_eq!(credit("- [ ] Parent\n\n\t\t- [x] Example\n\n  - [x] Child"),vec![false,true]);
+  assert_eq!(credit("- [ ] Parent\n  - [ ] Child\n\n        - [x] Example\n\n  - [x] Sibling\n- [ ] End"),vec![false,false,true,false]);
+  assert_eq!(credit("- [ ] Parent\n\n      ```\n      <!--\n      | Fake | Done |\n\n  - [x] Child"),vec![false,true]);
+ }
  #[test]fn standalone_indented_examples_are_not_progress(){
   assert_eq!(credit("Example:\n\n    - [x] Code\n\n- [ ] Actual"),vec![false]);
   assert_eq!(credit("\u{feff}    - [x] Leading code\n\n- [ ] Actual"),vec![false]);
