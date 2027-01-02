@@ -168,8 +168,8 @@ fn parse(raw:&str)->Vec<Milestone>{
  let mut code:Option<(char,usize,Option<usize>)>=None;
  let mut comment=false;
  let mut pre:Option<Option<usize>>=None;
- let pre_open=|s:&str|{let b=s.as_bytes();b.get(..4).is_some_and(|t|t.eq_ignore_ascii_case(b"<pre"))&&matches!(b.get(4),None|Some(b' '|b'\t'|b'>'))};
- let pre_close=|s:&str|s.as_bytes().windows(6).any(|w|w.eq_ignore_ascii_case(b"</pre>"));
+ let pre_open=|s:&str|s.as_bytes().strip_prefix(b"<").is_some_and(|b|[&b"pre"[..],&b"script"[..],&b"style"[..],&b"textarea"[..]].iter().any(|&t|b.get(..t.len()).is_some_and(|p|p.eq_ignore_ascii_case(t))&&matches!(b.get(t.len()),None|Some(b' '|b'\t'|b'>'))));
+ let pre_close=|s:&str|s.as_bytes().split(|&c|c==b'<').skip(1).any(|r|r.strip_prefix(b"/").is_some_and(|q|[&b"pre>"[..],&b"script>"[..],&b"style>"[..],&b"textarea>"[..]].iter().any(|&t|q.get(..t.len()).is_some_and(|w|w.eq_ignore_ascii_case(t)))));
  let mut indented_code=false;
  let mut after_blank=true;
  let mut list_cols:Vec<usize>=vec![];
@@ -563,4 +563,23 @@ mod list_fence_edge_tests{
  #[test] fn pre_utf8_boundary_safety(){assert_eq!(parse("<p€\n<pre>\n- [x] Example\n€</pre>\n- [ ] Real").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
  #[test] fn pre_container_dedent(){assert_eq!(parse("- Parent\n  <pre>\n  - [x] Example\n- [ ] Actual").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false]);}
  #[test] fn pre_container_blank_and_close(){assert_eq!(parse("- Parent\n  <pre>\n  - [x] Example\n\n  - [x] Second example\n  </pre>\n  - [ ] Actual\n- [x] Final").iter().map(|m|m.verified).collect::<Vec<_>>(),vec![false,true]);}
+}
+
+#[cfg(test)] mod type1_regressions {
+ use super::*;
+ #[test] fn raw_script_style_and_textarea_do_not_credit_checklists_or_tables() {
+  for (start,end) in [("<script type=\"text/javascript\">","</script>"),("<STYLE>","</style>"),("<textarea>","</TEXTAREA>")] {
+   let input=format!("{start}\n\n- [x] Literal sample\n| Faux | Done |\n{end}\n\n- [ ] Actual");
+   let result=parse(&input); assert_eq!(result.len(),1,"{start}"); assert!(!result[0].verified);
+  }
+ }
+ #[test] fn type1_end_tag_and_dedent_allow_real_tasks() {
+  for input in ["<textarea>\n- [x] Literal\n</STYLE>\n- [ ] Real", "- [ ] Parent\n  <script>\n  - [x] Literal\n- [x] Actual sibling"] {
+   let result=parse(input); assert_eq!(result.iter().map(|p|p.verified).collect::<Vec<_>>(),if input.starts_with('-'){vec![false,true]}else{vec![false]});
+  }
+ }
+ #[test] fn nonmatching_tag_prefix_and_same_line_blocks() {
+  assert_eq!(parse("<scripture>\n\n- [x] Actual").len(),1);
+  assert_eq!(parse("<textarea>literal</textarea>\n- [x] Actual").len(),1);
+ }
 }
