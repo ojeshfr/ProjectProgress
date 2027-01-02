@@ -32,6 +32,7 @@ Is(await ReleaseCheck.CheckAsync(huge,"1.0.1", default) is null, "bounded body")
 using var slow = new HttpClient(new Handler(HttpStatusCode.OK, ""));
 try { await ReleaseCheck.CheckAsync(slow,"1.0.1",default); throw new Exception("missing timeout"); }
 catch (OperationCanceledException) { Is(true,"network operation cancellation deadline"); }
+AgentFeedFingerprintTests.Run();
 sealed class Handler(HttpStatusCode status,string payload): HttpMessageHandler {
  protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
  {

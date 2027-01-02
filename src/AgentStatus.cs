@@ -178,28 +178,64 @@ internal static class AgentStatusStore
                 return "overflow";
 
             var stamps = new List<string>(bounded.Count);
+            var candidates = new List<(int Index, string Path, long Length, long LastWrite, long Creation)>();
+            int jsonCount = 0;
             foreach (string entry in bounded)
             {
                 string name = Path.GetFileName(entry);
                 var info = new FileInfo(entry);
-                if ((int)info.Attributes == -1)
+                FileAttributes attrs = info.Attributes;
+                if ((int)attrs == -1)
                 {
                     stamps.Add($"missing:{name}");
                     continue;
                 }
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
                 {
                     stamps.Add($"link:{name}");
                     continue;
                 }
-                if ((info.Attributes & FileAttributes.Directory) != 0)
+                if ((attrs & FileAttributes.Directory) != 0)
                 {
                     stamps.Add($"dir:{name}");
                     continue;
                 }
                 if (IsTempFileName(name))
                     continue;
-                stamps.Add($"file:{name}:{info.Length}:{info.LastWriteTimeUtc.Ticks}:{info.CreationTimeUtc.Ticks}");
+                long length = info.Length;
+                long lastWriteTicks = info.LastWriteTimeUtc.Ticks;
+                long creationTicks = info.CreationTimeUtc.Ticks;
+                string metaStamp = $"file:{name}:{length}:{lastWriteTicks}:{creationTicks}";
+                if (name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    jsonCount++;
+                stamps.Add(metaStamp);
+                if ((attrs & FileAttributes.Device) == 0 &&
+                    length > 0 && length <= MaxFileBytes &&
+                    IsConsumableAgentFileName(name))
+                {
+                    candidates.Add((stamps.Count - 1, entry, length, lastWriteTicks, creationTicks));
+                }
+            }
+            // ReadFeed rejects a feed with too many JSON files without consuming their contents.
+            if (jsonCount <= MaxAgentFiles && candidates.Count != 0)
+            {
+                dirInfo.Refresh();
+                if ((dirInfo.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory)
+                    return "unavailable:DirectoryChanged";
+                byte[] buffer = new byte[MaxFileBytes + 1];
+                foreach (var candidate in candidates)
+                {
+                    stamps[candidate.Index] = ComputeBoundedFileStamp(candidate.Path, stamps[candidate.Index],
+                        candidate.Length, candidate.LastWrite, candidate.Creation, buffer);
+                }
+                dirInfo.Refresh();
+                FileAttributes postDirAttrs = dirInfo.Attributes;
+                if ((int)postDirAttrs == -1)
+                    return "missing";
+                if ((postDirAttrs & FileAttributes.ReparsePoint) != 0)
+                    return "link";
+                if ((postDirAttrs & FileAttributes.Directory) == 0)
+                    return "unavailable:DirectoryChanged";
             }
             stamps.Sort(StringComparer.Ordinal);
             return string.Join("|", stamps);
@@ -207,6 +243,81 @@ internal static class AgentStatusStore
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return "unavailable:" + ex.GetType().Name;
+        }
+    }
+
+    private static bool IsConsumableAgentFileName(string name) =>
+        string.Equals(Path.GetExtension(name), ".json", StringComparison.OrdinalIgnoreCase) &&
+        IsSafeAgentId(Path.GetFileNameWithoutExtension(name));
+
+    private static bool MatchesRegularFileSnapshot(
+        string entry,
+        long expectedLength,
+        long expectedLastWriteTicks,
+        long expectedCreationTicks)
+    {
+        var info = new FileInfo(entry);
+        FileAttributes attrs = info.Attributes;
+        return (int)attrs != -1 &&
+               (attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) == 0 &&
+               info.Length == expectedLength &&
+               info.LastWriteTimeUtc.Ticks == expectedLastWriteTicks &&
+               info.CreationTimeUtc.Ticks == expectedCreationTicks;
+    }
+
+    private static string ComputeBoundedFileStamp(
+        string entry,
+        string metaStamp,
+        long expectedLength,
+        long expectedLastWriteTicks,
+        long expectedCreationTicks,
+        byte[] buffer)
+    {
+        try
+        {
+            if (!MatchesRegularFileSnapshot(entry, expectedLength, expectedLastWriteTicks, expectedCreationTicks))
+                return $"{metaStamp}:unavailable:ChangedDuringRead";
+            using var stream = new FileStream(
+                entry,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 1);
+            if (!MatchesRegularFileSnapshot(entry, expectedLength, expectedLastWriteTicks, expectedCreationTicks))
+                return $"{metaStamp}:unavailable:ChangedDuringRead";
+            if (!stream.CanSeek)
+                return $"{metaStamp}:unavailable:NonSeekable";
+            long preReadLength = stream.Length;
+            if (preReadLength > MaxFileBytes)
+                return $"{metaStamp}:oversize";
+            if (preReadLength != expectedLength)
+                return $"{metaStamp}:unavailable:ChangedDuringRead";
+
+            int maxToRead = (int)expectedLength + 1;
+            int total = 0;
+            while (total < maxToRead)
+            {
+                int read = stream.Read(buffer, total, maxToRead - total);
+                if (read == 0)
+                    break;
+                total += read;
+            }
+            if (total > MaxFileBytes)
+                return $"{metaStamp}:oversize";
+            long postReadLength = stream.Length;
+            if (postReadLength > MaxFileBytes)
+                return $"{metaStamp}:oversize";
+            if (total != expectedLength || postReadLength != expectedLength)
+                return $"{metaStamp}:unavailable:ChangedDuringRead";
+            if (!MatchesRegularFileSnapshot(entry, expectedLength, expectedLastWriteTicks, expectedCreationTicks))
+                return $"{metaStamp}:unavailable:ChangedDuringRead";
+
+            byte[] hash = System.Security.Cryptography.SHA256.HashData(buffer.AsSpan(0, total));
+            return $"{metaStamp}:sha256:{Convert.ToHexString(hash)}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"{metaStamp}:unavailable:{ex.GetType().Name}";
         }
     }
 
