@@ -1,5 +1,5 @@
 //! App-owned, read-only checkpoint ledger. Evidence is a label, never opened.
-use std::{fs,io::Read,path::Path,time::SystemTime};
+use std::{fs,io::Read,path::Path};
 const MAX:u64=64*1024;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum CheckState{Planned,Active,Verified}
@@ -12,23 +12,23 @@ impl LiveSnapshot{
  pub fn planned_count(&self)->usize{self.checks.len()}
 }
 #[derive(Default)]
-pub struct LiveReader{last:Option<(SystemTime,u64)>}
+pub struct LiveReader{last:Option<Vec<u8>>}
 impl LiveReader{
  /// None means unchanged, not an empty ledger. On Err, do not present cached credit as fresh.
  pub fn refresh(&mut self,path:&Path)->Result<Option<LiveSnapshot>,String>{
   let m=metadata(path).inspect_err(|_|self.last=None)?;
   let stamp=m.modified().ok().map(|t|(t,m.len()));
-  if stamp.is_some()&&stamp==self.last{return Ok(None)}
-  self.last=None;
-  let mut bytes=Vec::new();
+  let prev=self.last.take();
+  let mut bytes=Vec::with_capacity(m.len() as usize);
   fs::File::open(path).and_then(|f|f.take(MAX+1).read_to_end(&mut bytes)).map_err(|_|"Could not read checkpoint ledger locally.".to_owned())?;
   if bytes.len() as u64>MAX{return Err("Checkpoint ledger is too large.".into())}
   let after=metadata(path).ok().and_then(|m|m.modified().ok().map(|t|(t,m.len())));
-  if let Some(first)=stamp{if after!=Some(first){return Err("Ledger changed while reading; refresh again.".into())}}
-  // Cache invalid stable revisions too, so a timer does not scan them repeatedly.
-  self.last=stamp;
-  let raw=std::str::from_utf8(&bytes).map_err(|_|"Ledger must be UTF-8.".to_owned())?;
-  parse(raw).map(Some)
+  if let Some(first)=stamp{if after!=Some(first)||bytes.len() as u64!=first.1{return Err("Ledger changed while reading; refresh again.".into())}}
+  if stamp.is_some()&&prev.as_deref()==Some(bytes.as_slice()){self.last=prev;return Ok(None)}
+  // Validate before caching to avoid cloning; cache invalid stable revisions too, so a timer does not scan them repeatedly.
+  let parsed=std::str::from_utf8(&bytes).map_err(|_|"Ledger must be UTF-8.".to_owned()).and_then(parse);
+  if stamp.is_some(){self.last=Some(bytes)}
+  parsed.map(Some)
  }
 }
 fn metadata(path:&Path)->Result<fs::Metadata,String>{
@@ -194,4 +194,23 @@ fn stable_invalid_revision_is_cached_but_valid_update_is_read() {
     assert!(reader.refresh(&path).unwrap().is_none());
     fs::remove_file(&path).unwrap();
     fs::remove_dir(&dir).unwrap();
+}
+
+#[cfg(test)] mod same_stamp_tests {
+ use super::*;
+ #[test]fn changed_content_with_same_length_and_mtime_is_not_unchanged(){
+  let dir=std::env::current_dir().unwrap().join(format!("same-stamp-{}",std::process::id()));
+  fs::create_dir_all(&dir).unwrap();let path=dir.join("test.tsv");
+  let a="PROJECTPROGRESS-CHECKS\t1\t2027-01-02T06:00:00Z\na\tM1\tProof A\tplanned\t\t\n";
+  let b="PROJECTPROGRESS-CHECKS\t1\t2027-01-02T06:00:00Z\na\tM1\tProof B\tplanned\t\t\n";
+  assert_eq!(a.len(),b.len());
+  fs::write(&path,a).unwrap(); let stamp=fs::metadata(&path).unwrap().modified().unwrap();
+  let mut reader=LiveReader::default();
+  assert_eq!(reader.refresh(&path).unwrap().unwrap().checks[0].title,"Proof A");
+  fs::write(&path,b).unwrap();fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+  assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(),stamp);
+  let changed=reader.refresh(&path);let unchanged=reader.refresh(&path);
+  fs::remove_file(&path).unwrap();fs::remove_dir(&dir).unwrap();
+  assert_eq!(changed.unwrap().unwrap().checks[0].title,"Proof B");assert!(unchanged.unwrap().is_none());
+ }
 }
