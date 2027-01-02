@@ -11,6 +11,20 @@ Is(VersionTest(Json("v2.0.0", draft:true)) is null && VersionTest(Json("v2.0.0",
 Is(VersionTest(Json("v2.0.0-beta.2")) is null && VersionTest(Json("v02.0.0")) is null, "noncanonical stable versions ignored");
 Is(VersionTest("{") is null && VersionTest("{\"tag_name\":\"v2.0.0\"}") is null, "broken or incomplete metadata");
 Is(VersionTest(Json("v2.0.0"), "1.0.1-beta") is null, "unrecognized installed version");
+foreach (var row in new[] {
+    """{"draft":true,"draft":false,"prerelease":false,"tag_name":"v2.0.0"}""",
+    """{"draft":false,"draft":false,"prerelease":false,"tag_name":"v2.0.0"}""",
+    """{"draft":false,"prerelease":false,"prerelease":false,"tag_name":"v2.0.0"}""",
+    """{"draft":false,"prerelease":true,"prerelease":false,"tag_name":"v2.0.0"}""",
+    """{"draft":false,"prerelease":false,"tag_name":"v1.0.0","tag_name":"v2.0.0"}""",
+    """{"draft":false,"prerelease":false,"tag_name":"v2.0.0","tag_name":"v2.0.0"}""",
+    """{"\u0064raft":false,"draft":false,"prerelease":false,"tag_name":"v2.0.0"}""",
+    """{"draft":false,"pre\u0072elease":true,"prerelease":false,"tag_name":"v2.0.0"}""",
+    """{"draft":false,"prerelease":false,"tag\u005fname":"v2.0.0","tag_name":"v2.0.0"}"""
+}) Is(VersionTest(row) is null, "ambiguous root release metadata rejected");
+Is(VersionTest("""{"\u0064raft":false,"\u0070rerelease":false,"tag\u005fname":"v2.0.0"}""") == "v2.0.0", "single escaped property names accepted");
+Is(VersionTest("""{"draft":false,"prerelease":false,"tag_name":"v2.0.0","Draft":true,"body":"a","body":"b","meta":{"draft":true,"draft":false}}""") == "v2.0.0", "unrelated and nested metadata unchanged");
+Is(VersionTest("""{"Draft":false,"prerelease":false,"tag_name":"v2.0.0"}""") is null, "property names remain case-sensitive");
 string unavailable = DataBridge.FailureMessage("snapshot");
 Is(unavailable.Contains("project notes", StringComparison.OrdinalIgnoreCase) &&
    unavailable.Contains("Refresh", StringComparison.Ordinal) &&

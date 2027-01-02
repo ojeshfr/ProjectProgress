@@ -50,10 +50,29 @@ internal static class ReleaseCheck
         {
             using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 24 });
             var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("draft", out var draft) || draft.ValueKind != JsonValueKind.False ||
-                !root.TryGetProperty("prerelease", out var pre) || pre.ValueKind != JsonValueKind.False ||
-                !root.TryGetProperty("tag_name", out var tag) || tag.ValueKind != JsonValueKind.String) return null;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            bool hasDraft = false, hasPre = false, hasTag = false;
+            JsonElement tag = default;
+            foreach (var property in root.EnumerateObject())
+            {
+                if (property.NameEquals("draft"))
+                {
+                    if (hasDraft || property.Value.ValueKind != JsonValueKind.False) return null;
+                    hasDraft = true;
+                }
+                else if (property.NameEquals("prerelease"))
+                {
+                    if (hasPre || property.Value.ValueKind != JsonValueKind.False) return null;
+                    hasPre = true;
+                }
+                else if (property.NameEquals("tag_name"))
+                {
+                    if (hasTag || property.Value.ValueKind != JsonValueKind.String) return null;
+                    hasTag = true;
+                    tag = property.Value;
+                }
+            }
+            if (!hasDraft || !hasPre || !hasTag) return null;
             string? name = tag.GetString();
             Version? version = StableVersion(name);
             Version? installed = StableVersion(current);
